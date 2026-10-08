@@ -97,6 +97,7 @@ optchat date 3
 optchat compact --timeout 120      # waits for every possible tree node
 optchat export memory.html
 optchat import old-history.jsonl
+optchat backup                    # replaces ~/Desktop/optchat-backup.zip
 ```
 
 Import accepts one JSON object per line with `text`, optional `kind` (default
@@ -141,10 +142,13 @@ appending a newline. Missing or duplicate valid message IDs cause a clear error,
 because silently renumbering history would invalidate the entire tree.
 
 Back up `main/`, `tree/`, and `config.json`. They contain your complete captured
-chat and potentially sensitive tool output. Logs are never rotated or deleted
-by OptChat. Stop the daemon before a consistent filesystem backup or config
-change; existing summaries are reused, never recomputed. Keep byte budgets
-constant for a given chat to preserve its view behavior.
+chat and potentially sensitive tool output. `optchat backup [path]` stops the
+daemon, then replaces `~/Desktop/optchat-backup.zip` (or `path`) with the whole
+directory, so the archive always reflects the latest memory. Stop the daemon
+before any other consistent filesystem backup or config change; existing
+summaries are reused, never recomputed. Keep byte budgets constant for a given
+chat to preserve its view behavior. Logs are never rotated or deleted by
+OptChat.
 
 ## Hooks and MCP
 

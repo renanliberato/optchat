@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -41,9 +42,10 @@ class IntegrationTests(unittest.TestCase):
             pass
         self.folder.cleanup()
 
-    def cli(self, *args, input=None):
+    def cli(self, *args, input=None, env=None):
         result = subprocess.run([sys.executable, "-m", "optchat", "--home", str(self.home), *args],
-                                input=input, text=True, capture_output=True, cwd=ROOT, timeout=10)
+                                input=input, text=True, capture_output=True, cwd=ROOT, timeout=10,
+                                env={**os.environ, **(env or {})})
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
 
@@ -167,6 +169,26 @@ class IntegrationTests(unittest.TestCase):
         page = self.root / "memory.html"
         self.cli("export", str(page))
         self.assertIn("a note", page.read_text())
+
+    def test_backup_replaces_the_desktop_archive_of_the_whole_memory(self):
+        for i in range(3):
+            self.client.call("append", kind="user", text=f"message {i}")
+        self.cli("backup", env={"HOME": str(self.root)})
+        destination = self.root / "Desktop" / "optchat-backup.zip"
+        self.assertFalse(socket_path(self.home).exists())
+        with zipfile.ZipFile(destination) as archive:
+            names = archive.namelist()
+            content = b"".join(archive.read(name) for name in names)
+        self.assertIn("config.json", names)
+        self.assertTrue(any(name.startswith("main/") for name in names))
+        self.assertNotIn("rpc.sock", names)
+        self.assertIn(b"message 2", content)
+        self.client.call("append", kind="user", text="later message")
+        self.cli("backup", str(destination))
+        with zipfile.ZipFile(destination) as archive:
+            content = b"".join(archive.read(name) for name in archive.namelist())
+        self.assertIn(b"later message", content)
+        self.assertEqual(list(destination.parent.iterdir()), [destination])
 
     def test_failed_launch_keeps_unanswered_user_message(self):
         with self.assertRaises(FileNotFoundError):

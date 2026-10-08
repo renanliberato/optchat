@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 from .adapters import hook, hook_config, run_turn
+from .backup import backup, quiesce
 from .daemon import Client, DEFAULT_CONFIG, serve
 from .mcp import serve_stdio
 from .opencode import DEFAULT_MODEL as OPENCODE_MODEL
@@ -51,6 +52,9 @@ def parser():
     export.add_argument("path", type=Path)
     import_ = commands.add_parser("import", help="Append JSONL history; new IDs are assigned in input order")
     import_.add_argument("path", type=Path)
+    backup_ = commands.add_parser("backup", help="Stop the daemon and replace a zip of the whole memory directory")
+    backup_.add_argument("path", nargs="?", type=Path, default=Path("~/Desktop/optchat-backup.zip"),
+                         help="Archive destination (default: ~/Desktop/optchat-backup.zip)")
     config = commands.add_parser("hooks", help="Print hook configuration to merge into agent settings")
     config.add_argument("agent", choices=["codex", "claude"])
     hooks = commands.add_parser("hook", help="Handle a lifecycle hook JSON object from stdin")
@@ -153,6 +157,9 @@ def execute(args):
             client.call("append", kind=record.get("kind", "note"), text=record["text"],
                         date=record.get("date"), event_key=f"import:{digest}:{index}")
         output({"imported": len(records)})
+    elif command == "backup":
+        quiesce(home)
+        output(str(backup(home, args.path)))
     elif command == "hooks":
         output(hook_config(args.agent, home))
     elif command == "hook":
