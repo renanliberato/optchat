@@ -91,7 +91,7 @@ class OpenCodeTests(unittest.TestCase):
                 memory.close()
 
     def test_summary_transcript_usage_dedupe_and_errors(self):
-        step = {"type": "step_finish", "part": {"id": "step", "tokens": {
+        step = {"type": "step_finish", "part": {"id": "step", "cost": 0.0005, "tokens": {
             "input": 10, "output": 3, "cache": {"read": 20, "write": 4}}}}
         events = [text_event("kept", "a"), text_event("kept", "a"), text_event("facts", "b"), step, step]
         result = subprocess.CompletedProcess([], 0, "\n".join(map(json.dumps, events)), "")
@@ -103,6 +103,7 @@ class OpenCodeTests(unittest.TestCase):
             self.assertIn("assistant: kept\nfacts", call.kwargs["input"])
             self.assertIn("user: shorter", call.kwargs["input"])
             self.assertEqual(conversation.last_usage, {"input": 10, "output": 3, "cache_read": 20, "cache_write": 4})
+            self.assertEqual(conversation.last_cost, 0.0005)
             self.assertEqual(call.kwargs["env"]["OPTCHAT_INTERNAL"], "1")
             self.assertFalse(Path(call.kwargs["cwd"]).exists())
         for returncode, events in [(0, []), (0, [{"type": "error", "error": "quota"}]), (1, [])]:

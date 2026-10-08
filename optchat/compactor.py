@@ -173,6 +173,7 @@ class OpenCodeConversation(CodexConversation):
             raise RuntimeError(f"OpenCode compactor exited {result.returncode}: {result.stderr[-2000:]}")
         replies, errors, seen = [], [], set()
         self.last_usage = None
+        self.last_cost = None
         for line in result.stdout.splitlines():
             if not line.strip():
                 continue
@@ -196,6 +197,9 @@ class OpenCodeConversation(CodexConversation):
                          "cache_write": tokens.get("cache", {}).get("write", 0)}
                 self.last_usage = {name: (self.last_usage or {}).get(name, 0) + value
                                    for name, value in usage.items()}
+                cost = part.get("cost")
+                if isinstance(cost, (int, float)):
+                    self.last_cost = (self.last_cost or 0) + cost
         reply = "\n".join(replies)
         if errors or not reply:
             raise RuntimeError("OpenCode compactor returned no valid summary: " +
