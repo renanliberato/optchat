@@ -6,6 +6,7 @@ import fcntl
 import html
 import json
 import os
+import tempfile
 import threading
 import warnings
 from dataclasses import asdict, dataclass
@@ -103,6 +104,8 @@ class Memory:
         self.nodes: dict[Part, Node] = {}
         self.keys: dict[str, int] = {}
         self.view: list[Part] = []
+        self.view_compacting = False
+        self._view_snapshot = None
         self.closed = False
         try:
             self._load()
@@ -159,15 +162,75 @@ class Memory:
         for part in self.nodes:
             if part.l and any(child not in self.nodes for child in self.children(part)):
                 raise ValueError(f"Summary has missing children: {part}")
-        size, stalled = 0, False
-        for i in range(len(self.messages)):
+        self._load_view()
+
+    def _load_view(self) -> None:
+        path = self.home / "view.json"
+        end = 0
+        if path.exists():
+            try:
+                saved = json.loads(path.read_text())
+                end = saved["end"]
+                if (saved["version"] != 1 or type(end) is not int or
+                        not 0 <= end <= len(self.messages) or type(saved["compacting"]) is not bool):
+                    raise ValueError("Invalid view metadata")
+                cursor = 0
+                for level, index in saved["parts"]:
+                    if (type(level) is not int or type(index) is not int or
+                            not 0 <= level <= end.bit_length() or index < 0):
+                        raise ValueError("Invalid view part")
+                    part = Part(level, index)
+                    if (part.start != cursor or part.end > end or
+                            (part.l and part not in self.nodes)):
+                        raise ValueError("Invalid view coverage or missing summary")
+                    self.view.append(part)
+                    cursor = part.end
+                if cursor != end:
+                    raise ValueError("Incomplete view coverage")
+                self.view_compacting = saved["compacting"]
+            except (ValueError, TypeError, KeyError, OverflowError) as exc:
+                raise ValueError(f"Invalid saved view {path}: {exc}") from exc
+        # A crash may leave durable log entries beyond the atomic snapshot.
+        # Only replay that tail. Without a snapshot, migrate legacy logs once.
+        size, stalled = self.view_size(), False
+        for i in range(end, len(self.messages)):
             part = Part(0, i)
+            if not self.view:
+                size -= 1  # Empty render has one otherwise-unused blank line.
             self.view.append(part)
-            size += byte_size(self.text(part))
+            size += self._view_line_size(part)
             if not stalled:
-                size, moved = self._fit(size, i + 1)
-                if not moved:
-                    stalled = True
+                size, reached = self._fit(size, i + 1)
+                stalled = not reached
+        if stalled:
+            # No nodes are saved during load. Avoid repeatedly scanning a
+            # blocked prefix; newly replayed suffixes may now have parents.
+            self._fit(size, len(self.messages))
+        self._save_view()
+
+    def _save_view(self) -> None:
+        """Atomic checkpoint; the append-only log and tree remain authoritative."""
+        state = (tuple(self.view), len(self.messages), self.view_compacting)
+        if state == self._view_snapshot:
+            return
+        saved = {"version": 1, "end": len(self.messages), "compacting": self.view_compacting,
+                 "parts": [[p.l, p.i] for p in self.view]}
+        fd, name = tempfile.mkstemp(prefix=".view-", suffix=".tmp", dir=self.home)
+        path = Path(name)
+        try:
+            with os.fdopen(fd, "w") as stream:
+                json.dump(saved, stream, separators=(",", ":"))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(path, self.home / "view.json")
+            directory_fd = os.open(self.home, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+            self._view_snapshot = state
+        finally:
+            path.unlink(missing_ok=True)
 
     @staticmethod
     def _write(path: Path, data: bytes) -> None:
@@ -220,28 +283,46 @@ class Memory:
         return node.text if node else PLACEHOLDER
 
     def view_size(self) -> int:
-        return sum(byte_size(self.text(part)) for part in self.view)
+        return byte_size(self.render(False))
+
+    def _view_line_size(self, part: Part) -> int:
+        return byte_size(f"{part.start}+{part.n}|{self.text(part)}\n")
+
+    @property
+    def view_low_bytes(self) -> int:
+        return max(self.node_bytes, self.view_bytes // 2)
 
     def fit(self, total: int | None = None) -> None:
-        """Append/coarsen only. Select the oldest pair relative to its size."""
+        """Grow at the end; after overflow, merge to half the high watermark."""
         total = len(self.messages) if total is None else total
         self._fit(self.view_size(), total)
+        self._save_view()
 
     def _fit(self, size: int, total: int) -> tuple[int, bool]:
-        while size > self.view_bytes:
+        if size > self.view_bytes:
+            self.view_compacting = True
+        if not self.view_compacting:
+            return size, True
+        size, reached = self._coarsen(self.view, size, self.view_low_bytes, total, self._view_line_size)
+        self.view_compacting = not reached
+        return size, reached
+
+    def _coarsen(self, parts: list[Part], size: int, budget: int, total: int, line_size):
+        """Merge built sibling pairs, preserving coverage and older prefixes."""
+        while size > budget:
             candidates = []
-            for index, (a, b) in enumerate(zip(self.view, self.view[1:])):
+            for index, (a, b) in enumerate(zip(parts, parts[1:])):
                 parent = Part(a.l + 1, a.i // 2)
                 if a.l == b.l and a.i % 2 == 0 and b.i == a.i + 1 and parent in self.nodes:
-                    due = Fraction(total - a.start, 1 << (a.l + 2))
+                    due = Fraction(total - (b.end - 1), a.n)
                     candidates.append((due, -index, parent))
             if not candidates:
                 return size, False
             _, negative_index, parent = max(candidates)
             index = -negative_index
-            a, b = self.view[index:index + 2]
-            size += byte_size(self.text(parent)) - byte_size(self.text(a)) - byte_size(self.text(b))
-            self.view[index:index + 2] = [parent]
+            a, b = parts[index:index + 2]
+            size += line_size(parent) - line_size(a) - line_size(b)
+            parts[index:index + 2] = [parent]
         return size, True
 
     def save_node(self, part: Part, text: str) -> None:
@@ -284,7 +365,7 @@ class Memory:
             return self.messages[part.i].size
         return sum(self.nodes[c].size for c in self.children(part)) + 1
 
-    def context_lines(self, start: int, end: int) -> list[str]:
+    def context_lines(self, start: int, end: int, budget: int | None = None) -> list[str]:
         """Intersect the view with a historical range, splitting crossing nodes.
 
         A coarsened view node may include later messages. Never leak those into
@@ -292,35 +373,45 @@ class Memory:
         Pending leaves use their durable source so concurrent work has context.
         Caller holds cv.
         """
-        texts = []
+        parts = []
         def visit(p):
             if p.end <= start or p.start >= end:
                 return
             if p.start >= start and p.end <= end and p in self.nodes:
-                texts.append(self.nodes[p].text.replace("\n", " "))
+                parts.append(p)
             elif p.l:
                 for child in self.children(p):
                     visit(child)
             else:
-                texts.append(self.messages[p.i].source.replace("\n", " "))
+                parts.append(p)
         for p in self.view:
             if p.start >= end:
                 break
             visit(p)
+        def text(p):
+            value = self.nodes[p].text if p in self.nodes else self.messages[p.i].source
+            return value.replace("\n", " ")
+
+        if budget is not None:
+            self._coarsen(parts, sum(byte_size(text(p)) + 1 for p in parts), budget, end,
+                          lambda p: byte_size(text(p)) + 1)
+        texts = [text(p) for p in parts]
+        if budget is not None:
+            # Missing parents or large pending sources may prevent fitting the
+            # complete range. Keep a bounded, whole-line recent suffix then.
+            total = sum(byte_size(value) + 1 for value in texts)
+            first = 0
+            while first < len(texts) and total > budget:
+                total -= byte_size(texts[first]) + 1
+                first += 1
+            texts = texts[first:]
         return texts
 
-    def compact_context(self, part: Part) -> str:
+    def compact_context(self, part: Part, budget: int | None = None) -> str:
         end = part.start if part.l == 0 else part.end
-        texts = self.context_lines(0, end)
-        # Keep the most recent lines within the view budget; an over-budget view
-        # (tainted by failures, or a tiny configured budget) must not overflow
-        # the provider's input limit.
-        total = sum(byte_size(text) + 1 for text in texts)
-        first = 0
-        while first < len(texts) and total > self.view_bytes:
-            total -= byte_size(texts[first]) + 1
-            first += 1
-        return "<chat>\n" + "\n".join(texts[first:]) + "\n</chat>"
+        budget = self.view_bytes if budget is None else budget
+        texts = self.context_lines(0, end, max(0, budget - byte_size("<chat>\n\n</chat>")))
+        return "<chat>\n" + "\n".join(texts) + "\n</chat>"
 
     def render(self, require_settled: bool = True) -> str:
         with self.cv:

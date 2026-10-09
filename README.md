@@ -127,6 +127,7 @@ Storage is plain, durable JSONL:
   config.json
   main/YYYY-MM-DD.jsonl   # {i, kind, text, size, date, event_key}
   tree/YYYY-MM-DD.jsonl   # {l, i, text, size}
+  view.json              # atomic view checkpoint: parts, covered end, batch state
   daemon.log
   writer.lock            # OS-managed lifetime flock, no PID or lock expiry
   startup.lock
@@ -141,7 +142,7 @@ Invalid JSON tails are reported and skipped; missing newlines are repaired by
 appending a newline. Missing or duplicate valid message IDs cause a clear error,
 because silently renumbering history would invalidate the entire tree.
 
-Back up `main/`, `tree/`, and `config.json`. They contain your complete captured
+Back up `main/`, `tree/`, `view.json`, and `config.json`. They contain your complete captured
 chat and potentially sensitive tool output. `optchat backup [path]` stops the
 daemon, then replaces `~/Desktop/optchat-backup.zip` (or `path`) with the whole
 directory, so the archive always reflects the latest memory. Stop the daemon
@@ -249,6 +250,18 @@ The engine follows the specification's binary nodes, free nodes, contextual
 compression without addressing prefixes, exact UTF-8 byte accounting, five
 oversize attempts keeping the shortest, ordered leaf compression, eight jobs,
 incremental most-due merging, summary-only settling, and pre-append turn views.
+The view grows at its end until it exceeds 128,000 bytes, then merges built
+sibling pairs down to 64,000 bytes. Priority measures age from a pair's last
+message, divided by its child size; equal priorities favor the oldest pair.
+If some parents are not ready, the batch continues as nodes become available,
+including after a restart. Between batches the existing prefix stays unchanged.
+
+`view.json` preserves the exact live partition and batch state across restarts.
+It is replaced atomically after flushing and syncing the file, then syncing the
+directory. A crash after a log append but before its checkpoint replays only the
+uncheckpointed tail. Existing histories without this file reconstruct once and
+save a checkpoint; existing summaries are reused. An invalid checkpoint raises
+an error instead of silently rebuilding a different view.
 Same-level nodes (consecutive leaves, or pairs of adjacent lines) are compressed
 in one model call (`batch_leaves`, default 8, `1` disables batching), and several
 independent frontier batches run at once; a reply that does not yield exactly one
@@ -258,6 +271,14 @@ Summarization now reuses an older context snapshot for each window of 32 nodes
 at a given tree level (`summary_cache_window`; `0` restores the changing-view
 layout). A fresh `<recent_chat>` tail carries intervening decisions, including
 pending predecessors; the two blocks together stay within the context budget.
+The compactor has an independent 32,000-byte context cap
+(`summary_context_bytes` in `config.json`; `0` uses the main view budget), bounded
+by the main view budget for small chats. Up to 8,192 bytes are reserved for the
+fresh tail. Built parent summaries further coarsen the context before any older
+lines are omitted; if missing parents or large pending sources prevent fitting,
+only whole recent lines are kept. This projection does not change the main view.
+The cap includes context tags but excludes the system prompt and task source.
+Byte-limit prompts use a ruler of dashes, with no example decisions to copy.
 The snapshot survives view coarsening. Historical nodes crossing a cutoff are
 split into their children, so later messages cannot leak into earlier summaries.
 This also works with `batch_leaves: 1`: each node still has its own conversation
@@ -289,12 +310,19 @@ The report separates first attempts from corrections, includes provider, actual
 cost, tokens, latency, byte-limit compliance, and source/reference/new summaries
 for manual fidelity review. It contains private history and is created with
 mode 0600; keep it outside version control. The running chat is never modified.
-Defaults are 512-byte summary targets and a 128,000-byte view budget. The budget
-counts summary text, as in the spec; addressing markup adds overhead. Oversize
+Defaults are 512-byte summary targets and a 128,000-byte view high watermark.
+The view budget counts the rendered UTF-8 bytes, including IDs, line separators,
+and chat tags. The low watermark is half the high watermark, with a floor of
+one summary target. Oversize
 summaries or very small configured budgets can leave an irreducible view over
 budget; history is never truncated to force a fit. A request the provider
 rejects for exceeding its length limit is retried with the largest source cut
 by ten percent, so a pathological message still becomes a summary.
+
+`python3 scripts/benchmark-view-cache.py` replays synthetic messages through the
+view scheduler without network or model calls. It compares unchanged prefixes
+at similar average view sizes; these are scheduling metrics, not provider cache
+hits or measured API savings. See [the offline replay](docs/view-cache-benchmark.md).
 
 The wrappers deliberately use fresh invocations (`codex exec --ephemeral` and
 `claude -p --no-session-persistence`, or `opencode run`), without resume/continue. Hooks in a normal

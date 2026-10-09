@@ -367,22 +367,21 @@ def summarizer_factory(config: dict):
 
 
 def scale(limit: int) -> str:
-    example = ("user: Keep preferences verbatim; finish the requested implementation. "
-               "talk: Built durable chat storage and fresh turns. echo: Tests passed; "
-               "tool: Read the project configuration. user: Use the same memory when "
-               "switching agents. talk: Pending question: choose the deployment host. ")
-    return (example * (limit // len(example) + 1))[:limit]
+    return "-" * limit
 
 
 class Compactor:
     def __init__(self, memory: Memory, factory, jobs: int = 8, tries: int = 5,
                  retry: float = 10, report=print, batch: int = 8, telemetry=None,
-                 cache_window: int = 32):
+                 cache_window: int = 32, context_bytes: int = 32_000):
+        if type(context_bytes) is not int or (context_bytes != 0 and context_bytes < 64):
+            raise ValueError("summary_context_bytes must be 0 or at least 64")
         self.memory, self.factory = memory, factory
         self.jobs, self.tries, self.retry, self.report = jobs, tries, retry, report
         self.batch = max(1, batch)
         self.telemetry = telemetry
         self.cache_window = max(0, cache_window)
+        self.context_bytes = context_bytes or memory.view_bytes
         self.contexts: OrderedDict[tuple[int, int], tuple[int, str]] = OrderedDict()
         self.busy: set[Part] = set()
         self.failed: dict[Part, str] = {}
@@ -480,14 +479,17 @@ class Compactor:
         No extra model calls, accumulated conversations, or synthetic padding.
         """
         mem = self.memory
+        context_budget = min(self.context_bytes, mem.view_bytes)
         if not self.cache_window:
-            return mem.compact_context(part)
+            return mem.compact_context(part, context_budget)
+        overhead = byte_size("<chat>\n\n</chat>" + RECENT_CHAT + "\n</recent_chat>")
+        context_budget = max(0, context_budget - overhead)
         key = (part.l, part.i // self.cache_window)
         anchor = key[1] * self.cache_window * part.n
         if key not in self.contexts:
-            # Reserve room for fresh context without exceeding the view budget.
-            texts = mem.context_lines(0, anchor)
-            budget = max(0, mem.view_bytes - min(8192, mem.view_bytes // 4))
+            # Reserve room for fresh context within the independent summary budget.
+            budget = context_budget - min(8192, context_budget // 4)
+            texts = mem.context_lines(0, anchor, budget)
             kept, total = [], 0
             for text in reversed(texts):
                 if total + byte_size(text) + 1 > budget:
@@ -501,10 +503,10 @@ class Compactor:
         self.contexts.move_to_end(key)
         used, prefix = self.contexts[key]
         end = part.start if part.l == 0 else part.end
-        texts = mem.context_lines(anchor, end)
+        texts = mem.context_lines(anchor, end, max(0, context_budget - used))
         kept, total = [], 0
         for text in reversed(texts):
-            if total + byte_size(text) + 1 > mem.view_bytes - used:
+            if total + byte_size(text) + 1 > context_budget - used:
                 break
             kept.append(text)
             total += byte_size(text) + 1
@@ -660,7 +662,7 @@ class Compactor:
                 # Keep merges fed so the view stays compact; an over-budget view
                 # favors merges (they are the only way down) without starving
                 # leaves, whose context is capped independently.
-                share = 4 if mem.view_size() > mem.view_bytes else 2
+                share = 4 if mem.view_compacting else 2
                 self._fill_frontier(now, max(1, self.jobs // share))
                 self._fill_candidates(now)
                 self._fill_frontier(now, self.jobs)

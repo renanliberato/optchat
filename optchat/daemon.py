@@ -23,7 +23,8 @@ from .telemetry import Telemetry
 
 DEFAULT_CONFIG = {"node_bytes": 512, "view_bytes": 128_000, "jobs": 8, "tries": 5,
                   "retry_seconds": 10, "summarizer": "claude", "summary_model": "sonnet",
-                  "summary_timeout": 180, "batch_leaves": 8, "summary_cache_window": 32}
+                  "summary_timeout": 180, "batch_leaves": 8, "summary_cache_window": 32,
+                  "summary_context_bytes": 32_000}
 
 
 def socket_path(home: Path) -> Path:
@@ -57,7 +58,8 @@ class Service:
                                    config["tries"], config["retry_seconds"],
                                    report=lambda text: print(text, file=sys.stderr, flush=True),
                                    batch=config.get("batch_leaves", 8), telemetry=self.telemetry,
-                                   cache_window=config.get("summary_cache_window", 32))
+                                   cache_window=config.get("summary_cache_window", 32),
+                                   context_bytes=config.get("summary_context_bytes", 32_000))
         self.compactor.start()
 
     def dispatch(self, method: str, params: dict, cancelled=None):
@@ -117,10 +119,12 @@ class Service:
                 return {"messages": len(mem.messages), "nodes": len(mem.nodes),
                         "view_parts": len(mem.view), "view_bytes": mem.view_size(),
                         "view_budget": mem.view_bytes, "settled": mem.first() == len(mem.messages),
+                        "view_low_budget": mem.view_low_bytes, "view_compacting": mem.view_compacting,
                         "pending_leaves": sum(Part(0, i) not in mem.nodes for i in range(len(mem.messages))),
                         "queued_nodes": sum(p not in compactor.busy for p in mem.candidates()),
                         "worker_limit": compactor.jobs, "pid": os.getpid(),
                         "summary_cache_window": compactor.cache_window,
+                        "summary_context_bytes": compactor.context_bytes,
                         "cached_context_windows": len(compactor.contexts),
                         "metrics": self.telemetry.snapshot(),
                         "busy": [f"{p.start}+{p.n}" for p in sorted(compactor.busy)],

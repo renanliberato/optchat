@@ -56,6 +56,8 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(sorted(ids), list(range(12)))
         status = self.client.call("compact", timeout=5)
         self.assertEqual(status["summary_cache_window"], 32)
+        self.assertEqual(status["summary_context_bytes"], 32000)
+        self.assertEqual(status["view_low_budget"], 256)
         self.assertGreater(status["cached_context_windows"], 0)
         self.assertTrue(status["settled"])
         self.assertEqual(status["nodes"], 22)  # 12 + 6 + 3 + 1
@@ -67,6 +69,7 @@ class IntegrationTests(unittest.TestCase):
         while socket_path(self.home).exists() and time.monotonic() < deadline:
             time.sleep(0.02)
         self.assertEqual(self.client.call("status")["messages"], 12)
+        self.assertEqual(self.client.call("context", timeout=5), view)
         requests = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
                     {"jsonrpc": "2.0", "method": "notifications/initialized"},
                     {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "zoom", "arguments": {"id": 0, "n": 1}}}]

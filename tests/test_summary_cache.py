@@ -89,6 +89,37 @@ class SummaryCacheTests(unittest.TestCase):
         self.assertNotIn("decision-6", first)
         self.assertIn("decision-7", second)
 
+    def test_independent_smaller_budget_with_and_without_frozen_prefix(self):
+        self.mem.view_bytes = 8192
+        self.seed(64)
+        for window in (0, 4):
+            with self.subTest(window=window):
+                self.worker.cache_window = window
+                self.worker.contexts.clear()
+                self.worker.context_bytes = 1024
+                context = self.context(Part(0, 64))
+                self.assertLessEqual(byte_size(context), 1024)
+                self.assertIn('decision-63', context)
+                self.assertEqual(len(self.mem.view), 64, 'Compactor budget must not shrink the main view')
+
+    def test_smaller_context_merges_built_history_before_dropping_old_decisions(self):
+        self.mem.view_bytes = 8192
+        self.seed(64)
+        for level in range(1, 7):
+            for i in range(64 // (1 << level)):
+                summary = ('user: KEEP-PRIVATE; ' if i == 0 else 'talk: ') + f'past range {level}:{i}'
+                self.mem.save_node(Part(level, i), summary)
+        self.worker.context_bytes = 1024
+        context = self.context(Part(0, 64))
+        self.assertLessEqual(byte_size(context), 1024)
+        self.assertIn('KEEP-PRIVATE', context, 'Use available parent summaries instead of discarding old history')
+        self.mem.append('user', 'NEW-DECISION ' * 10)
+        self.mem.save_node(Part(0, 64), 'user: NEW-DECISION')
+        later = self.context(Part(0, 65))
+        self.assertEqual(context.split(RECENT_CHAT)[0], later.split(RECENT_CHAT)[0])
+        self.assertIn('NEW-DECISION', later)
+        self.assertNotIn('NEW-DECISION', context)
+
 
 class PrefixWarmupTests(unittest.TestCase):
     def test_cold_request_finishes_before_waiters_then_warm_calls_are_parallel(self):
