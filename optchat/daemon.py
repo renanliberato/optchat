@@ -21,10 +21,9 @@ from .compactor import Compactor, summarizer_factory
 from .memory import Memory, Part
 from .telemetry import Telemetry
 
-DEFAULT_CONFIG = {"node_bytes": 512, "view_bytes": 128_000, "jobs": 8, "tries": 5,
-                  "retry_seconds": 10, "summarizer": "claude", "summary_model": "sonnet",
-                  "summary_timeout": 180, "batch_leaves": 8, "summary_cache_window": 32,
-                  "summary_context_bytes": 32_000}
+DEFAULT_CONFIG = {"node_bytes": 512, "view_bytes": 128_000, "summary_view_bytes": 32_000,
+                  "jobs": 64, "tries": 5, "retry_seconds": 10, "summarizer": "claude",
+                  "summary_model": "sonnet", "summary_timeout": 180}
 
 
 def socket_path(home: Path) -> Path:
@@ -51,15 +50,14 @@ def load_config(home: Path) -> dict:
 class Service:
     def __init__(self, home: Path):
         config = load_config(home)
-        self.memory = Memory(home, config["node_bytes"], config["view_bytes"])
+        self.memory = Memory(home, config["node_bytes"], config["view_bytes"],
+                             config["summary_view_bytes"])
         self.telemetry = Telemetry(home)
         factory = self.telemetry.conversation(summarizer_factory(config))
         self.compactor = Compactor(self.memory, factory, config["jobs"],
                                    config["tries"], config["retry_seconds"],
                                    report=lambda text: print(text, file=sys.stderr, flush=True),
-                                   batch=config.get("batch_leaves", 8), telemetry=self.telemetry,
-                                   cache_window=config.get("summary_cache_window", 32),
-                                   context_bytes=config.get("summary_context_bytes", 32_000))
+                                   telemetry=self.telemetry)
         self.compactor.start()
 
     def dispatch(self, method: str, params: dict, cancelled=None):
@@ -123,9 +121,7 @@ class Service:
                         "pending_leaves": sum(Part(0, i) not in mem.nodes for i in range(len(mem.messages))),
                         "queued_nodes": sum(p not in compactor.busy for p in mem.candidates()),
                         "worker_limit": compactor.jobs, "pid": os.getpid(),
-                        "summary_cache_window": compactor.cache_window,
-                        "summary_context_bytes": compactor.context_bytes,
-                        "cached_context_windows": len(compactor.contexts),
+                        "summary_view_bytes": mem.seen_bytes, "summary_view_parts": len(mem.seen),
                         "metrics": self.telemetry.snapshot(),
                         "busy": [f"{p.start}+{p.n}" for p in sorted(compactor.busy)],
                         "failures": {f"{p.start}+{p.n}": e for p, e in compactor.failed.items()}}

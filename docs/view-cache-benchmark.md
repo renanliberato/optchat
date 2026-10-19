@@ -48,9 +48,8 @@ watermark, atomic snapshot failure with durable-tail recovery, legacy migration,
 and rejection of invalid checkpoint coverage. Real-process daemon tests verify
 that the rendered view survives shutdown and restart unchanged.
 
-Compactor tests also cover the independent configurable 32 KB context cap,
-coarsening built history before dropping older lines, recent decisions,
-historical cutoffs, out-of-order jobs, UTF-8 budgets, stable frozen prefixes,
-and the content-free ruler. These structural tests do not establish LLM summary
-quality at the smaller context size. Set `summary_context_bytes: 0` to retain
-the main view budget when comparing fidelity with paid calls.
+Compactor tests also cover the compactions' own view (`summary_view_bytes`,
+default 32 KB): one shared cached prefix for concurrent leaves, a prefix that
+only grows between merge batches, and no view of messages not summarized yet.
+These structural tests do not establish LLM summary quality at the smaller
+context size.

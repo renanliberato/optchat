@@ -12,7 +12,7 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from .compactor import MASTER, VIEW_DOC, OPTCHAT_GUIDANCE
+from .compactor import SYSTEM, VIEW_DOC, OPTCHAT_GUIDANCE
 from . import opencode
 
 
@@ -160,7 +160,7 @@ def run_turn(client, agent: str, text: str, binary=None, model=None, cwd=None,
         try:
             begin = client.call("begin", text=text, event_key=key, timeout=timeout)
             begun = True
-            system = MASTER + "\n" + OPTCHAT_GUIDANCE + "\n" + VIEW_DOC + "\n" + instructions
+            system = SYSTEM + "\n" + OPTCHAT_GUIDANCE + "\n" + instructions
             command = agent_command(agent, client.home, system, binary, model, cwd, sandbox, permission_mode)
             payload = begin["view"] + "\n\n" + text
             executable, arguments = mcp_command(client.home)

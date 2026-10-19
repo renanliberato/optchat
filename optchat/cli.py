@@ -29,7 +29,6 @@ def parser():
                                              "opencode-go/deepseek-v4.1-flash for opencode, openai/gpt-6-luna for openrouter")
     init.add_argument("--node-bytes", type=int, default=512)
     init.add_argument("--view-bytes", type=int, default=128_000)
-    init.add_argument("--batch-leaves", type=int, default=8, help="Same-level nodes compressed per model call")
     append = commands.add_parser("append", help="Append a verbatim message")
     append.add_argument("kind", choices=["user", "talk", "tool", "echo", "note"])
     append.add_argument("text", nargs="?", help="Read stdin if omitted")
@@ -105,8 +104,7 @@ def execute(args):
         model = args.summary_model or {"codex": "gpt-6-luna", "opencode": OPENCODE_MODEL,
                                        "openrouter": "openai/gpt-6-luna"}.get(args.summarizer, "sonnet")
         config = {**DEFAULT_CONFIG, "summarizer": args.summarizer, "summary_model": model,
-                  "node_bytes": args.node_bytes, "view_bytes": args.view_bytes,
-                  "batch_leaves": args.batch_leaves}
+                  "node_bytes": args.node_bytes, "view_bytes": args.view_bytes}
         if args.summary_command:
             config["summary_command"] = shlex.split(args.summary_command)
         home.mkdir(parents=True, exist_ok=True, mode=0o700)

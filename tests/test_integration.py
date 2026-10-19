@@ -55,10 +55,10 @@ class IntegrationTests(unittest.TestCase):
             ids = [future.result()["i"] for future in futures]
         self.assertEqual(sorted(ids), list(range(12)))
         status = self.client.call("compact", timeout=5)
-        self.assertEqual(status["summary_cache_window"], 32)
-        self.assertEqual(status["summary_context_bytes"], 32000)
+        self.assertEqual(status["summary_view_bytes"], 32000)
+        self.assertEqual(status["worker_limit"], 64)
         self.assertEqual(status["view_low_budget"], 256)
-        self.assertGreater(status["cached_context_windows"], 0)
+        self.assertGreater(status["summary_view_parts"], 0)
         self.assertTrue(status["settled"])
         self.assertEqual(status["nodes"], 22)  # 12 + 6 + 3 + 1
         view = self.client.call("context", timeout=5)

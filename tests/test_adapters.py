@@ -132,19 +132,18 @@ class AdapterTests(unittest.TestCase):
         path.chmod(0o700)
         return path, capture
 
-    def test_codex_summarizer_sends_transcript_and_parses_events(self):
+    def test_codex_summarizer_sends_each_request_alone_and_parses_events(self):
         reply = {"type": "item.completed", "item": {"id": "a", "type": "agent_message", "text": "user: kept"}}
         binary, capture = self.fake_codex([
             {"type": "thread.started", "thread_id": "t"},
             {"type": "error", "message": "non-fatal warning"},
             reply, reply, {"type": "turn.completed", "usage": {}}])
         conversation = CodexConversation(model="gpt-6-luna", binary=str(binary))
-        self.assertEqual(conversation.ask("compress this"), "user: kept")
-        self.assertEqual(conversation.ask("that line is too long"), "user: kept")
+        self.assertEqual(conversation.ask([("<chat>\n", True), ("compress this", False)]), "user: kept")
+        self.assertEqual(conversation.ask([("that line is too long", False)]), "user: kept")
         calls = [json.loads(line) for line in capture.read_text().splitlines()]
-        self.assertEqual(calls[0]["prompt"], "compress this")
-        self.assertIn("assistant: user: kept", calls[1]["prompt"])
-        self.assertIn("user: that line is too long", calls[1]["prompt"])
+        self.assertEqual(calls[0]["prompt"], "<chat>\ncompress this")
+        self.assertEqual(calls[1]["prompt"], "that line is too long")
         for flag in ("--ephemeral", "--ignore-user-config", "--json"):
             self.assertIn(flag, calls[1]["argv"])
         self.assertIn('model_reasoning_effort="high"', calls[1]["argv"])
@@ -155,7 +154,7 @@ class AdapterTests(unittest.TestCase):
         binary, _ = self.fake_codex([{"type": "error", "message": "quota exhausted"}])
         conversation = CodexConversation(binary=str(binary))
         with self.assertRaises(RuntimeError) as caught:
-            conversation.ask("compress this")
+            conversation.ask([("compress this", False)])
         self.assertIn("no summary", str(caught.exception))
         self.assertIn("quota exhausted", str(caught.exception))
 

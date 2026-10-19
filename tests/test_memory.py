@@ -6,7 +6,7 @@ import warnings
 from pathlib import Path
 from unittest.mock import patch
 
-from optchat.compactor import Compactor, scale
+from optchat.compactor import Compactor, joined, scale
 from optchat.memory import Memory, Part, byte_size, cap_result, cut_bytes
 
 
@@ -180,212 +180,159 @@ class CompactorTests(unittest.TestCase):
             finally:
                 worker.close()
 
-    def test_context_no_ids_whole_source_and_same_conversation_retries(self):
+    def test_view_with_ids_whole_source_and_fresh_retries(self):
         with tempfile.TemporaryDirectory() as folder, Memory(Path(folder), 64, 256) as mem:
             mem.append("user", "context first")
             mem.append("user", "full source " * 100)
             calls = []
 
             class Oversize:
-                def ask(self, prompt):
-                    calls.append(prompt)
-                    return ("é" * 40 if "full source" in prompt and "That line is" not in prompt
-                            else "user: condensed")
+                def ask(self, blocks):
+                    calls.append(blocks)
+                    text = joined(blocks)
+                    return "é" * 40 if "Too long" not in text else "user: condensed"
 
-            factory = unittest.mock.Mock(return_value=Oversize())
-            worker = Compactor(mem, factory, cache_window=0)
+            factory = unittest.mock.Mock(side_effect=Oversize)
+            worker = Compactor(mem, factory)
             worker.build(Part(0, 0))
             worker.build(Part(0, 1))
             worker.close()
-            self.assertEqual(factory.call_count, 1)
-            self.assertIn("<chat>\nuser: context first\n</chat>", calls[0])
-            self.assertNotIn("0+1|", calls[0])
-            self.assertIn("full source " * 100, calls[0])
-            self.assertIn("That line is 80 bytes", calls[1])
-            self.assertIn("Output only the shortened line", calls[1])
+            self.assertEqual(factory.call_count, 2, "Each try is a fresh request")
+            first, second = joined(calls[0]), joined(calls[1])
+            self.assertTrue(first.startswith("<chat>\n0+1|user: context first\n</chat>\n"
+                                             "Compaction: compress message 1 into one line"))
+            self.assertIn("full source " * 100 + "\n</input>", first)
+            self.assertTrue(second.startswith(first), "A retry resends the request, then a note")
+            self.assertIn("Too long: your last line for this <input> was 80 bytes", second)
             self.assertEqual(mem.nodes[Part(0, 0)].text, "user: context first")
             self.assertEqual(mem.nodes[Part(0, 1)].text, "user: condensed")
+
+    def test_merge_task_names_lines_and_view_stops_at_its_end(self):
+        with tempfile.TemporaryDirectory() as folder, Memory(Path(folder), 64, 4096) as mem:
+            for i in range(6):
+                mem.append("user", f"m{i}")
+                mem.save_node(Part(0, i), f"user: m{i}")
+            mem.append("user", "pending " * 30)
+            calls = []
+
+            class Record:
+                def ask(self, blocks):
+                    calls.append(blocks)
+                    return "user: merged"
+
+            for i in range(2):
+                mem.save_node(Part(1, i), "user: " + f"pair {i} " * 8)
+            worker = Compactor(mem, Record)
+            worker.build(Part(2, 0))
+            worker.close()
+            text = joined(calls[0])
+            self.assertIn("Compaction: merge lines 0+2 and 2+2, adjacent", text)
+            self.assertIn("their messages, 0 to 3, in more detail", text)
+            view = text.split("</chat>")[0]
+            self.assertIn("3+1|user: m3", view)
+            self.assertNotIn("4+1|", view, "A merge's view ends at its last message")
+            self.assertNotIn("pending", text)
+
+    def test_blocks_mark_the_last_whole_block_only(self):
+        with tempfile.TemporaryDirectory() as folder, Memory(Path(folder), 64, 4096) as mem:
+            for i in range(10):
+                mem.append("user", f"m{i}")
+                mem.save_node(Part(0, i), f"user: m{i}")
+            with mem.cv:
+                blocks = mem.blocks(10)
+                few = mem.blocks(3)
+            self.assertEqual([mark for _, mark in blocks], [False, False, True, False])
+            self.assertEqual(blocks[2][0], "".join(f"{i}+1|user: m{i}\n" for i in range(4, 8)))
+            self.assertEqual(blocks[3][0], "8+1|user: m8\n9+1|user: m9\n</chat>\n")
+            self.assertEqual([mark for _, mark in few], [True, False])
+
+    def test_compactions_view_merges_under_its_own_budget_and_survives_restart(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with Memory(Path(folder), 64, 100_000, seen_bytes=200) as mem:
+                for i in range(16):
+                    mem.append("user", f"decision {i:02d}")
+                    mem.save_node(Part(0, i), f"user: decision {i:02d}")
+                for l in range(1, 4):
+                    for i in range(16 >> l):
+                        mem.save_node(Part(l, i), f"user: range {l}:{i}")
+                mem.append("user", "decision 16")
+                mem.save_node(Part(0, 16), "user: decision 16")
+                seen = list(mem.seen)
+                self.assertEqual(len(mem.view), 17, "The main view keeps its own budget")
+                self.assertLess(len(seen), 17)
+                self.assertLessEqual(sum(byte_size(mem.line(p)) + 1 for p in seen), 200)
+                self.assertEqual(seen[-1].end, 17)
+            with Memory(Path(folder), 64, 100_000, seen_bytes=200) as mem:
+                self.assertEqual(mem.seen, seen)
+
+    def test_compactions_view_ends_at_first_pending_message(self):
+        with tempfile.TemporaryDirectory() as folder, Memory(Path(folder), 64, 4096) as mem:
+            mem.append("user", "short")
+            mem.save_node(Part(0, 0), "user: short")
+            mem.append("user", "pending " * 30)
+            mem.append("user", "later")
+            self.assertEqual(mem.seen, [Part(0, 0)])
+
+    def test_legacy_checkpoint_rebuilds_compactions_view(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with Memory(Path(folder), 64, 4096) as mem:
+                for i in range(3):
+                    mem.append("user", f"m{i}")
+                    mem.save_node(Part(0, i), f"user: m{i}")
+            path = Path(folder) / "view.json"
+            saved = json.loads(path.read_text())
+            saved["version"] = 1
+            del saved["seen"], saved["seen_compacting"]
+            path.write_text(json.dumps(saved))
+            with Memory(Path(folder), 64, 4096) as mem:
+                self.assertEqual(mem.seen, [Part(0, i) for i in range(3)])
 
     def test_shortest_attempt_after_five_tries(self):
         with tempfile.TemporaryDirectory() as folder, Memory(Path(folder), 64, 256) as mem:
             mem.append("user", "source" * 100)
+            sizes = iter([90, 80, 85, 81, 88])
 
             class Oversize:
-                index = 0
-
-                def ask(self, prompt):
-                    size = [90, 80, 85, 81, 88][self.index]
-                    self.index += 1
-                    return "s" * size
+                def ask(self, blocks):
+                    return "s" * next(sizes)
 
             worker = Compactor(mem, Oversize)
             worker.build(Part(0, 0))
             worker.close()
             self.assertEqual(mem.nodes[Part(0, 0)].size, 80)
 
-    def test_correction_echo_is_rejected_and_retried(self):
-        with tempfile.TemporaryDirectory() as folder, Memory(Path(folder), 64, 256) as mem:
-            mem.append("user", "source" * 100)
-
-            class Echo:
-                index = 0
-
-                def ask(self, prompt):
-                    replies = ["s" * 90,
-                               "user: Prior line was 90 bytes; enforce the limit",
-                               "user: condensed"]
-                    reply = replies[self.index]
-                    self.index += 1
-                    return reply
-
-            worker = Compactor(mem, Echo)
-            worker.build(Part(0, 0))
-            worker.close()
-            self.assertEqual(mem.nodes[Part(0, 0)].text, "user: condensed")
-
-    def test_batch_leaves_compress_in_one_call_and_save_each(self):
+    def test_background_one_node_per_call_settles(self):
         with tempfile.TemporaryDirectory() as folder, Memory(Path(folder), 64, 256) as mem:
             for i in range(3):
                 mem.append("user", f"message {i} " + "source " * 20)
             calls = []
 
-            class Batch:
-                def ask(self, prompt):
-                    calls.append(prompt)
-                    return "\n".join(f"user: batch {i}" for i in range(3))
-
-            factory = unittest.mock.Mock(return_value=Batch())
-            worker = Compactor(mem, factory, batch=8)
-            worker.build_batch([Part(0, 0), Part(0, 1), Part(0, 2)])
-            worker.close()
-            self.assertEqual(factory.call_count, 1)
-            self.assertIn("MESSAGE 1:", calls[0])
-            self.assertIn("MESSAGE 3:", calls[0])
-            self.assertEqual([mem.nodes[Part(0, i)].text for i in range(3)],
-                             ["user: batch 0", "user: batch 1", "user: batch 2"])
-
-    def test_batch_direct_saves_short_messages_without_model(self):
-        with tempfile.TemporaryDirectory() as folder, Memory(Path(folder), 64, 256) as mem:
-            mem.append("user", "long one " * 20)
-            mem.append("echo", "ok")
-            mem.append("user", "long two " * 20)
-            calls = []
-
-            class Batch:
-                def ask(self, prompt):
-                    calls.append(prompt)
-                    return "user: first\nuser: second"
-
-            factory = unittest.mock.Mock(return_value=Batch())
-            worker = Compactor(mem, factory, batch=8)
-            worker.build_batch([Part(0, 0), Part(0, 1), Part(0, 2)])
-            worker.close()
-            self.assertEqual(factory.call_count, 1)
-            self.assertNotIn("echo: ok", calls[0])
-            self.assertEqual(mem.nodes[Part(0, 1)].text, "echo: ok")
-            self.assertEqual(mem.nodes[Part(0, 0)].text, "user: first")
-            self.assertEqual(mem.nodes[Part(0, 2)].text, "user: second")
-
-    def test_batch_parses_numbered_lines(self):
-        with tempfile.TemporaryDirectory() as folder, Memory(Path(folder), 64, 256) as mem:
-            for i in range(2):
-                mem.append("user", f"message {i} " + "source " * 20)
-
-            class Numbered:
-                def ask(self, prompt):
-                    return "1. user: first\n2. user: second"
-
-            factory = unittest.mock.Mock(return_value=Numbered())
-            worker = Compactor(mem, factory, batch=8)
-            worker.build_batch([Part(0, 0), Part(0, 1)])
-            worker.close()
-            self.assertEqual(factory.call_count, 1)
-            self.assertEqual(mem.nodes[Part(0, 0)].text, "user: first")
-            self.assertEqual(mem.nodes[Part(0, 1)].text, "user: second")
-
-    def test_batch_rejects_misnumbered_lines(self):
-        with tempfile.TemporaryDirectory() as folder, Memory(Path(folder), 64, 256) as mem:
-            for i in range(2):
-                mem.append("user", f"message {i} " + "source " * 20)
-            calls = []
-
-            class Wrong:
-                def ask(self, prompt):
-                    calls.append(prompt)
-                    if len(calls) == 1:
-                        return "2. user: first\n1. user: second"
+            class Single:
+                def ask(self, blocks):
+                    calls.append(blocks)
                     return "user: single"
 
-            factory = unittest.mock.Mock(return_value=Wrong())
-            worker = Compactor(mem, factory, batch=8)
-            worker.build_batch([Part(0, 0), Part(0, 1)])
+            worker = Compactor(mem, Single)
+            worker.start()
+            try:
+                worker.settle(timeout=2)
+            finally:
+                worker.close()
+            self.assertEqual(len(calls), 3)
+            self.assertTrue(all(Part(0, i) in mem.nodes for i in range(3)))
+
+    def test_ready_orders_nodes_by_their_messages(self):
+        with tempfile.TemporaryDirectory() as folder, Memory(Path(folder), 64, 4096) as mem:
+            for i in range(4):
+                mem.append("user", f"m{i}")
+                mem.save_node(Part(0, i), f"user: m{i}")
+            mem.append("user", "pending " * 30)
+            mem.append("user", "later " * 30)
+            worker = Compactor(mem, Reply)
+            with mem.cv:
+                ready = worker.ready(float("inf"))
             worker.close()
-            self.assertEqual(factory.call_count, 3)
-            self.assertTrue(all(node.text == "user: single" for node in mem.nodes.values()))
-
-    def test_batch_falls_back_to_single_calls_on_wrong_count(self):
-        with tempfile.TemporaryDirectory() as folder, Memory(Path(folder), 64, 256) as mem:
-            for i in range(3):
-                mem.append("user", f"message {i} " + "source " * 20)
-            calls = []
-
-            class Short:
-                def ask(self, prompt):
-                    calls.append(prompt)
-                    return "user: one line only"
-
-            factory = unittest.mock.Mock(return_value=Short())
-            worker = Compactor(mem, factory, batch=8)
-            worker.build_batch([Part(0, 0), Part(0, 1), Part(0, 2)])
-            worker.close()
-            self.assertEqual(factory.call_count, 4)
-            self.assertEqual(len(mem.nodes), 3)
-            self.assertTrue(all(node.text == "user: one line only" for node in mem.nodes.values()))
-
-    def test_batch_retries_oversize_lines_individually(self):
-        with tempfile.TemporaryDirectory() as folder, Memory(Path(folder), 64, 256) as mem:
-            for i in range(2):
-                mem.append("user", f"message {i} " + "source " * 20)
-            calls = []
-
-            class Mixed:
-                def ask(self, prompt):
-                    calls.append(prompt)
-                    if len(calls) == 1:
-                        return "user: good\n" + "x" * 100
-                    return "user: fixed"
-
-            factory = unittest.mock.Mock(return_value=Mixed())
-            worker = Compactor(mem, factory, batch=8)
-            worker.build_batch([Part(0, 0), Part(0, 1)])
-            worker.close()
-            self.assertEqual(mem.nodes[Part(0, 0)].text, "user: good")
-            self.assertEqual(mem.nodes[Part(0, 1)].text, "user: fixed")
-
-    def test_background_batch_and_single_paths_both_settle(self):
-        for batch in (1, 8):
-            with tempfile.TemporaryDirectory() as folder, Memory(Path(folder), 64, 256) as mem:
-                for i in range(3):
-                    mem.append("user", f"message {i} " + "source " * 20)
-                calls = []
-
-                class Sized:
-                    def ask(self, prompt):
-                        calls.append(prompt)
-                        count = prompt.count("MESSAGE ")
-                        if count:
-                            return "\n".join(f"user: batch {i}" for i in range(count))
-                        return "user: single"
-
-                worker = Compactor(mem, Sized, batch=batch)
-                worker.start()
-                try:
-                    worker.settle(timeout=2)
-                finally:
-                    worker.close()
-                expected = 1 if batch > 1 else 3
-                self.assertEqual(len(calls), expected, f"batch={batch}")
-                self.assertTrue(all(Part(0, i) in mem.nodes for i in range(3)))
+            self.assertEqual(ready, [Part(1, 0), Part(1, 1), Part(0, 4), Part(0, 5)])
 
     def test_overflow_patterns(self):
         from optchat.compactor import OVERFLOW
@@ -408,7 +355,8 @@ class CompactorTests(unittest.TestCase):
             class Overflowing:
                 limit = None
 
-                def ask(self, prompt):
+                def ask(self, blocks):
+                    prompt = joined(blocks)
                     calls.append(prompt)
                     self.limit = self.limit or len(prompt) // 2
                     if len(prompt) > self.limit:
@@ -424,32 +372,6 @@ class CompactorTests(unittest.TestCase):
             self.assertLess(len(calls[-1]), len(calls[0]))
             self.assertEqual(len(reports), 1)
             self.assertIn("truncating the largest source", reports[0])
-
-    def test_over_length_batch_truncates_only_the_offending_source(self):
-        with tempfile.TemporaryDirectory() as folder, Memory(Path(folder), 64, 256) as mem:
-            mem.append("user", "small source " * 6)
-            mem.append("user", "huge source " * 2000)
-            calls = []
-
-            class Overflowing:
-                limit = None
-
-                def ask(self, prompt):
-                    calls.append(prompt)
-                    self.limit = self.limit or len(prompt) // 2
-                    if len(prompt) > self.limit:
-                        raise RuntimeError("input_too_large: request exceeds the maximum length")
-                    return "1. user: first\n2. user: second"
-
-            factory = unittest.mock.Mock(return_value=Overflowing())
-            worker = Compactor(mem, factory, batch=8)
-            worker.build_batch([Part(0, 0), Part(0, 1)])
-            worker.close()
-            self.assertGreater(len(calls), 1)
-            self.assertEqual(calls[-1].count("small source"), calls[0].count("small source"))
-            self.assertLess(calls[-1].count("huge source"), calls[0].count("huge source"))
-            self.assertEqual(mem.nodes[Part(0, 0)].text, "user: first")
-            self.assertEqual(mem.nodes[Part(0, 1)].text, "user: second")
 
     def test_over_length_without_truncatable_source_still_fails(self):
         with tempfile.TemporaryDirectory() as folder, Memory(Path(folder), 64, 256) as mem:

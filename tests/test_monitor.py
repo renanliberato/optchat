@@ -103,9 +103,9 @@ class MonitorTests(unittest.TestCase):
                          'output_tokens': 4, 'cached_input_tokens': 20}}]
         with patch('optchat.compactor.subprocess.run', return_value=CompletedProcess([], 0, json.dumps(claude_reply), '')):
             claude = ClaudeConversation()
-            self.assertEqual(claude.ask('prompt'), 'summary')
+            self.assertEqual(claude.ask([('prompt', False)]), 'summary')
             self.assertEqual(claude.last_usage, {'input': 10, 'output': 4, 'cache_read': 20, 'cache_write': 5})
         with patch('optchat.compactor.subprocess.run', return_value=CompletedProcess([], 0, '\n'.join(map(json.dumps, codex_events)), '')):
             codex = CodexConversation()
-            self.assertEqual(codex.ask('prompt'), 'summary')
+            self.assertEqual(codex.ask([('prompt', False)]), 'summary')
             self.assertEqual(codex.last_usage, {'input': 10, 'output': 4, 'cache_read': 20})

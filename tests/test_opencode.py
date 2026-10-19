@@ -11,7 +11,7 @@ from unittest.mock import patch
 from optchat import opencode
 from optchat.adapters import Events, agent_command, run_turn
 from optchat.cli import execute, parser
-from optchat.compactor import COMPACT, OpenCodeConversation, summarizer_factory
+from optchat.compactor import SYSTEM, OpenCodeConversation, summarizer_factory
 from test_adapters import LocalClient
 from optchat.memory import Memory
 
@@ -51,7 +51,7 @@ class OpenCodeTests(unittest.TestCase):
             self.assertEqual(config["agent"]["optchat"]["prompt"], "Olá\n👋")
             self.assertEqual(config["mcp"]["optchat"]["command"], ["python", "mcp"])
             self.assertEqual(config["share"], "disabled")
-            summary = json.loads(opencode.environment(COMPACT, internal=True)["OPENCODE_CONFIG_CONTENT"])
+            summary = json.loads(opencode.environment(SYSTEM, internal=True)["OPENCODE_CONFIG_CONTENT"])
             self.assertEqual(summary["agent"]["optchat"]["permission"], {"*": "deny"})
             self.assertFalse(summary["mcp"]["other"]["enabled"])
             self.assertEqual(json.loads(os.environ["OPENCODE_CONFIG_CONTENT"]), previous)
@@ -90,18 +90,17 @@ class OpenCodeTests(unittest.TestCase):
             finally:
                 memory.close()
 
-    def test_summary_transcript_usage_dedupe_and_errors(self):
+    def test_summary_requests_alone_usage_dedupe_and_errors(self):
         step = {"type": "step_finish", "part": {"id": "step", "cost": 0.0005, "tokens": {
             "input": 10, "output": 3, "cache": {"read": 20, "write": 4}}}}
         events = [text_event("kept", "a"), text_event("kept", "a"), text_event("facts", "b"), step, step]
         result = subprocess.CompletedProcess([], 0, "\n".join(map(json.dumps, events)), "")
         with patch("optchat.compactor.subprocess.run", return_value=result) as run:
             conversation = OpenCodeConversation()
-            self.assertEqual(conversation.ask("compress"), "kept\nfacts")
-            self.assertEqual(conversation.ask("shorter"), "kept\nfacts")
+            self.assertEqual(conversation.ask([("compress", False)]), "kept\nfacts")
+            self.assertEqual(conversation.ask([("shorter", False)]), "kept\nfacts")
             call = run.call_args
-            self.assertIn("assistant: kept\nfacts", call.kwargs["input"])
-            self.assertIn("user: shorter", call.kwargs["input"])
+            self.assertEqual(call.kwargs["input"], "shorter")
             self.assertEqual(conversation.last_usage, {"input": 10, "output": 3, "cache_read": 20, "cache_write": 4})
             self.assertEqual(conversation.last_cost, 0.0005)
             self.assertEqual(call.kwargs["env"]["OPTCHAT_INTERNAL"], "1")
@@ -111,5 +110,4 @@ class OpenCodeTests(unittest.TestCase):
             with patch("optchat.compactor.subprocess.run", return_value=result):
                 conversation = OpenCodeConversation()
                 with self.assertRaises(RuntimeError):
-                    conversation.ask("compress")
-                self.assertEqual(conversation.messages, [])
+                    conversation.ask([("compress", False)])

@@ -17,6 +17,9 @@ from pathlib import Path
 KINDS = {"user", "talk", "tool", "echo", "note"}
 PLACEHOLDER = "(not summarized yet: zoom it)"
 CAP = 30_000
+# A compaction's view comes in blocks of this many lines; the last whole one
+# ends the prefix marked for the provider's cache.
+BLOCK = 4
 
 
 def byte_size(text: str) -> int:
@@ -87,9 +90,10 @@ class Node:
 class Memory:
     """One process owns a chat; threads share this object through a condition."""
 
-    def __init__(self, home: Path, node_bytes: int = 512, view_bytes: int = 128_000):
-        if node_bytes < 64 or view_bytes < node_bytes:
-            raise ValueError("Require node_bytes >= 64 and view_bytes >= node_bytes")
+    def __init__(self, home: Path, node_bytes: int = 512, view_bytes: int = 128_000,
+                 seen_bytes: int = 32_000):
+        if node_bytes < 64 or view_bytes < node_bytes or seen_bytes < node_bytes:
+            raise ValueError("Require node_bytes >= 64 and view_bytes, seen_bytes >= node_bytes")
         self.home = Path(home).resolve()
         self.home.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._lock_file = (self.home / "writer.lock").open("a+")
@@ -98,13 +102,17 @@ class Memory:
         except BlockingIOError:
             self._lock_file.close()
             raise RuntimeError(f"Another writer owns {self.home}") from None
-        self.node_bytes, self.view_bytes = node_bytes, view_bytes
+        self.node_bytes, self.view_bytes, self.seen_bytes = node_bytes, view_bytes, seen_bytes
         self.cv = threading.Condition(threading.RLock())
         self.messages: list[Message] = []
         self.nodes: dict[Part, Node] = {}
         self.keys: dict[str, int] = {}
         self.view: list[Part] = []
         self.view_compacting = False
+        # The compactions' own view: built lines only, up to the first message
+        # not summarized, merged like the main view but under seen_bytes.
+        self.seen: list[Part] = []
+        self.seen_compacting = False
         self._view_snapshot = None
         self.closed = False
         try:
@@ -171,7 +179,7 @@ class Memory:
             try:
                 saved = json.loads(path.read_text())
                 end = saved["end"]
-                if (saved["version"] != 1 or type(end) is not int or
+                if (saved["version"] not in (1, 2) or type(end) is not int or
                         not 0 <= end <= len(self.messages) or type(saved["compacting"]) is not bool):
                     raise ValueError("Invalid view metadata")
                 cursor = 0
@@ -188,6 +196,8 @@ class Memory:
                 if cursor != end:
                     raise ValueError("Incomplete view coverage")
                 self.view_compacting = saved["compacting"]
+                if saved["version"] == 2:
+                    self._load_seen(saved["seen"], saved["seen_compacting"], end)
             except (ValueError, TypeError, KeyError, OverflowError) as exc:
                 raise ValueError(f"Invalid saved view {path}: {exc}") from exc
         # A crash may leave durable log entries beyond the atomic snapshot.
@@ -206,15 +216,33 @@ class Memory:
             # No nodes are saved during load. Avoid repeatedly scanning a
             # blocked prefix; newly replayed suffixes may now have parents.
             self._fit(size, len(self.messages))
+        self._reach_seen()
         self._save_view()
+
+    def _load_seen(self, parts, compacting, end: int) -> None:
+        """Version 1 checkpoints have no compactions' view: it is rebuilt."""
+        if type(compacting) is not bool:
+            raise ValueError("Invalid seen metadata")
+        cursor = 0
+        for level, index in parts:
+            if type(level) is not int or type(index) is not int or level < 0 or index < 0:
+                raise ValueError("Invalid seen part")
+            part = Part(level, index)
+            if part.start != cursor or part.end > end or part not in self.nodes:
+                raise ValueError("Invalid seen coverage or missing summary")
+            self.seen.append(part)
+            cursor = part.end
+        self.seen_compacting = compacting
 
     def _save_view(self) -> None:
         """Atomic checkpoint; the append-only log and tree remain authoritative."""
-        state = (tuple(self.view), len(self.messages), self.view_compacting)
+        state = (tuple(self.view), len(self.messages), self.view_compacting,
+                 tuple(self.seen), self.seen_compacting)
         if state == self._view_snapshot:
             return
-        saved = {"version": 1, "end": len(self.messages), "compacting": self.view_compacting,
-                 "parts": [[p.l, p.i] for p in self.view]}
+        saved = {"version": 2, "end": len(self.messages), "compacting": self.view_compacting,
+                 "parts": [[p.l, p.i] for p in self.view],
+                 "seen": [[p.l, p.i] for p in self.seen], "seen_compacting": self.seen_compacting}
         fd, name = tempfile.mkstemp(prefix=".view-", suffix=".tmp", dir=self.home)
         path = Path(name)
         try:
@@ -285,8 +313,11 @@ class Memory:
     def view_size(self) -> int:
         return byte_size(self.render(False))
 
+    def line(self, part: Part) -> str:
+        return f"{part.start}+{part.n}|{self.text(part).replace(chr(10), ' ')}"
+
     def _view_line_size(self, part: Part) -> int:
-        return byte_size(f"{part.start}+{part.n}|{self.text(part)}\n")
+        return byte_size(self.line(part)) + 1
 
     @property
     def view_low_bytes(self) -> int:
@@ -296,16 +327,43 @@ class Memory:
         """Grow at the end; after overflow, merge to half the high watermark."""
         total = len(self.messages) if total is None else total
         self._fit(self.view_size(), total)
+        self._reach_seen()
         self._save_view()
 
     def _fit(self, size: int, total: int) -> tuple[int, bool]:
-        if size > self.view_bytes:
-            self.view_compacting = True
-        if not self.view_compacting:
-            return size, True
-        size, reached = self._coarsen(self.view, size, self.view_low_bytes, total, self._view_line_size)
-        self.view_compacting = not reached
+        size, self.view_compacting, reached = self._shrink(
+            self.view, size, self.view_bytes, self.view_compacting, total)
         return size, reached
+
+    def _shrink(self, parts: list[Part], size: int, high: int, compacting: bool, total: int):
+        """Past `high`, merge to half; a batch blocked by missing parents goes on later."""
+        if size > high:
+            compacting = True
+        if not compacting:
+            return size, False, True
+        size, reached = self._coarsen(parts, size, max(self.node_bytes, high // 2), total,
+                                      self._view_line_size)
+        return size, not reached, reached
+
+    def _reach_seen(self) -> None:
+        """Extend the compactions' view to the first message not summarized.
+
+        It changes only at its end between batches, so every compaction reads
+        the same prefix from the provider's cache. Caller holds cv or is loading.
+        """
+        end = self.first()
+        cursor = self.seen[-1].end if self.seen else 0
+        if cursor >= end and not self.seen_compacting:
+            return
+        size = sum(self._view_line_size(p) for p in self.seen)
+        # A batch blocked by missing parents goes on as they are built.
+        size, self.seen_compacting, _ = self._shrink(
+            self.seen, size, self.seen_bytes, self.seen_compacting, cursor)
+        for i in range(cursor, end):
+            self.seen.append(Part(0, i))
+            size += self._view_line_size(Part(0, i))
+            size, self.seen_compacting, _ = self._shrink(
+                self.seen, size, self.seen_bytes, self.seen_compacting, i + 1)
 
     def _coarsen(self, parts: list[Part], size: int, budget: int, total: int, line_size):
         """Merge built sibling pairs, preserving coverage and older prefixes."""
@@ -365,61 +423,26 @@ class Memory:
             return self.messages[part.i].size
         return sum(self.nodes[c].size for c in self.children(part)) + 1
 
-    def context_lines(self, start: int, end: int, budget: int | None = None) -> list[str]:
-        """Intersect the view with a historical range, splitting crossing nodes.
+    def blocks(self, end: int) -> list[tuple[str, bool]]:
+        """The compactions' view before message `end`, as (text, marked) blocks.
 
-        A coarsened view node may include later messages. Never leak those into
-        an earlier summary, or lose its earlier children at a snapshot boundary.
-        Pending leaves use their durable source so concurrent work has context.
-        Caller holds cv.
+        Lines come BLOCK at a time; one is marked for the cache: the last whole
+        block, else the opening tag. A line crossing `end` is left out, so no
+        summary sees messages after its own. Caller holds cv.
         """
-        parts = []
-        def visit(p):
-            if p.end <= start or p.start >= end:
-                return
-            if p.start >= start and p.end <= end and p in self.nodes:
-                parts.append(p)
-            elif p.l:
-                for child in self.children(p):
-                    visit(child)
-            else:
-                parts.append(p)
-        for p in self.view:
-            if p.start >= end:
-                break
-            visit(p)
-        def text(p):
-            value = self.nodes[p].text if p in self.nodes else self.messages[p.i].source
-            return value.replace("\n", " ")
-
-        if budget is not None:
-            self._coarsen(parts, sum(byte_size(text(p)) + 1 for p in parts), budget, end,
-                          lambda p: byte_size(text(p)) + 1)
-        texts = [text(p) for p in parts]
-        if budget is not None:
-            # Missing parents or large pending sources may prevent fitting the
-            # complete range. Keep a bounded, whole-line recent suffix then.
-            total = sum(byte_size(value) + 1 for value in texts)
-            first = 0
-            while first < len(texts) and total > budget:
-                total -= byte_size(texts[first]) + 1
-                first += 1
-            texts = texts[first:]
-        return texts
-
-    def compact_context(self, part: Part, budget: int | None = None) -> str:
-        end = part.start if part.l == 0 else part.end
-        budget = self.view_bytes if budget is None else budget
-        texts = self.context_lines(0, end, max(0, budget - byte_size("<chat>\n\n</chat>")))
-        return "<chat>\n" + "\n".join(texts) + "\n</chat>"
+        lines = [self.line(p) + "\n" for p in self.seen if p.end <= end and p in self.nodes]
+        whole = len(lines) // BLOCK
+        blocks = [("<chat>\n", whole == 0)]
+        for k in range(whole):
+            blocks.append(("".join(lines[k * BLOCK:(k + 1) * BLOCK]), k == whole - 1))
+        blocks.append(("".join(lines[whole * BLOCK:]) + "</chat>\n", False))
+        return blocks
 
     def render(self, require_settled: bool = True) -> str:
         with self.cv:
             if require_settled and self.first() != len(self.messages):
                 raise RuntimeError("History is not summarized yet")
-            return "<chat>\n" + "\n".join(
-                f"{p.start}+{p.n}|{self.text(p).replace(chr(10), ' ')}" for p in self.view
-            ) + "\n</chat>"
+            return "<chat>\n" + "\n".join(self.line(p) for p in self.view) + "\n</chat>"
 
     def zoom(self, id: int, n: int) -> str:
         with self.cv:
@@ -432,7 +455,7 @@ class Memory:
             children = self.children(parent)
             if any(c not in self.nodes for c in children):
                 raise ValueError(f"No built line {id}+{n}.")
-            return "\n".join(f"{p.start}+{p.n}|{self.text(p).replace(chr(10), ' ')}" for p in children)
+            return "\n".join(self.line(p) for p in children)
 
     def date(self, id: int) -> str:
         with self.cv:

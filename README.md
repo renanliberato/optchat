@@ -127,7 +127,7 @@ Storage is plain, durable JSONL:
   config.json
   main/YYYY-MM-DD.jsonl   # {i, kind, text, size, date, event_key}
   tree/YYYY-MM-DD.jsonl   # {l, i, text, size}
-  view.json              # atomic view checkpoint: parts, covered end, batch state
+  view.json              # atomic checkpoint of both views: parts, covered end, batch state
   daemon.log
   writer.lock            # OS-managed lifetime flock, no PID or lock expiry
   startup.lock
@@ -247,8 +247,8 @@ seconds; inspect `status` and `daemon.log`, or cancel a wait with Ctrl-C.
 ## Fidelity and limits
 
 The engine follows the specification's binary nodes, free nodes, contextual
-compression without addressing prefixes, exact UTF-8 byte accounting, five
-oversize attempts keeping the shortest, ordered leaf compression, eight jobs,
+exact UTF-8 byte accounting, five oversize attempts keeping the shortest,
+one node per call with 64 calls at once (`jobs`) in message order,
 incremental most-due merging, summary-only settling, and pre-append turn views.
 The view grows at its end until it exceeds 128,000 bytes, then merges built
 sibling pairs down to 64,000 bytes. Priority measures age from a pair's last
@@ -262,54 +262,39 @@ directory. A crash after a log append but before its checkpoint replays only the
 uncheckpointed tail. Existing histories without this file reconstruct once and
 save a checkpoint; existing summaries are reused. An invalid checkpoint raises
 an error instead of silently rebuilding a different view.
-Same-level nodes (consecutive leaves, or pairs of adjacent lines) are compressed
-in one model call (`batch_leaves`, default 8, `1` disables batching), and several
-independent frontier batches run at once; a reply that does not yield exactly one
-valid line per item falls back to per-item calls.
+Compaction follows [UniiChat](https://github.com/VictorTaelin/UniiChat).
+Turns and compactions share one system prompt (`master.txt`, `view.txt` and
+`compact.txt`); a turn appends the hook guidance and the user's instructions.
+Each call compresses one message or merges two lines. Its user message is
+the compactions' own view, then the task (`Compaction: compress message 12
+...` or `Compaction: merge lines 8+2 and 10+2 ...`) with its `<input>`.
 
-Summarization now reuses an older context snapshot for each window of 32 nodes
-at a given tree level (`summary_cache_window`; `0` restores the changing-view
-layout). A fresh `<recent_chat>` tail carries intervening decisions, including
-pending predecessors; the two blocks together stay within the context budget.
-The compactor has an independent 32,000-byte context cap
-(`summary_context_bytes` in `config.json`; `0` uses the main view budget), bounded
-by the main view budget for small chats. Up to 8,192 bytes are reserved for the
-fresh tail. Built parent summaries further coarsen the context before any older
-lines are omitted; if missing parents or large pending sources prevent fitting,
-only whole recent lines are kept. This projection does not change the main view.
-The cap includes context tags but excludes the system prompt and task source.
-Byte-limit prompts use a ruler of dashes, with no example decisions to copy.
-The snapshot survives view coarsening. Historical nodes crossing a cutoff are
-split into their children, so later messages cannot leak into earlier summaries.
-This also works with `batch_leaves: 1`: each node still has its own conversation
-and correction history, while its input prefix is shared with other nodes.
+The compactions' view is a second view of the same tree, kept in `view.json`
+beside the main one. It reaches the first message not yet summarized and
+merges by the same most-due rule, but under `summary_view_bytes` (default
+32,000, so 16,000-32,000 bytes). It changes only at its end between merge
+batches, so concurrent compactions read the same prefix. A compaction sees
+the lines that end before its node: a leaf's messages before it, a merge's
+through its last message. A line crossing that point is left out.
+
+The view is sent in blocks of four lines. The last whole block is marked as
+the end of the cached prefix; the rest of the view and the task are not
+marked. On OpenRouter, OpenAI GPT-5.6 and GPT-6 models get an explicit
+breakpoint there, and Anthropic models get `cache_control` there and on the
+system prompt. Other models keep automatic caching.
+`openrouter_explicit_cache: false` disables both. The Claude, Codex and
+OpenCode CLIs receive the same text, unmarked; their own caching applies.
+
+Every try is a fresh request with no history. A line over the limit is
+retried with the same request plus a note of its size and where the limit
+cuts it. The model never sees its earlier tries.
 
 OpenRouter nodes share a `session_id` for provider sticky routing. One actual
-summary warms a cold prefix before other workers use it concurrently; no extra
-warm-up request is made. On OpenAI GPT-5.6 and GPT-6 models, explicit caching marks
-only the shared snapshot, leaving unique sources and fresh tails uncached and
-avoiding cache-write charges on those one-off tokens. Other models retain
-automatic caching. `openrouter_explicit_cache: false` disables the explicit
-controls. Short prefixes below a provider's minimum and expired/evicted caches
-can still miss; no artificial padding is added. ZDR and data-collection-deny
-routing remain mandatory; extended cache retention is not requested.
-
-To benchmark on a private history copy using different messages, rather than
-identical-prompt replays:
-
-```sh
-python3 scripts/benchmark-summary-cache.py --start 40246 --count 8 \
-  --budget .10 --output /tmp/optchat-cache-benchmark.json
-```
-
-This makes paid requests with the configured model/key. It stops starting calls
-once reported spending reaches `--budget` (the final call can cross that amount).
-Each arm has a cold benchmark namespace. Messages stream into isolated copies;
-archived merge summaries drive view coarsening without buying extra merges.
-The report separates first attempts from corrections, includes provider, actual
-cost, tokens, latency, byte-limit compliance, and source/reference/new summaries
-for manual fidelity review. It contains private history and is created with
-mode 0600; keep it outside version control. The running chat is never modified.
+summary writes a cold prefix before other workers read it; no extra warm-up
+request is made. Short prefixes below a provider's minimum and expired or
+evicted caches can still miss; no artificial padding is added. ZDR and
+data-collection-deny routing remain mandatory; extended cache retention is
+not requested.
 Defaults are 512-byte summary targets and a 128,000-byte view high watermark.
 The view budget counts the rendered UTF-8 bytes, including IDs, line separators,
 and chat tags. The low watermark is half the high watermark, with a floor of
