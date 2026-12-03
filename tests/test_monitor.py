@@ -120,6 +120,7 @@ class MonitorTests(unittest.TestCase):
             self.assertEqual(claude.ask([('<chat>\na\n', False), ('b\n', True), ('</chat>\ntask', False)]), 'line')
         command = run.call_args.args[0]
         self.assertEqual(command[command.index('--input-format') + 1], 'stream-json')
+        self.assertEqual(command[command.index('--effort') + 1], 'medium')
         message = json.loads(run.call_args.kwargs['input'])
         self.assertEqual(message['message']['content'], [
             {'type': 'text', 'text': '<chat>\na\nb\n', 'cache_control': {'type': 'ephemeral', 'ttl': '1h'}},

@@ -91,10 +91,12 @@ class ClaudeWarmupTests(unittest.TestCase):
         self.assertEqual(used, ["<chat>\na\nb\n"])
 
     def test_claude_factory_shares_one_hour_warmup(self):
-        factory = summarizer_factory({"summarizer": "claude"})
+        factory = summarizer_factory({"summarizer": "claude", "summary_model": "haiku",
+                                      "claude_reasoning_effort": "low"})
         first, second = factory(), factory()
         self.assertIs(first.warmup, second.warmup)
         self.assertEqual(first.warmup.ttl, 3600)
+        self.assertEqual((first.model, first.effort), ("haiku", "low"))
 
 
 class PrefixWarmupTests(unittest.TestCase):

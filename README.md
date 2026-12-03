@@ -22,8 +22,10 @@ optchat chat --agent codex --cwd /path/to/project --sandbox workspace-write
 ```
 
 Install and authenticate the CLI you use (`codex`, `claude` or `opencode`) beforehand. The default compactor
-uses `claude -p --model sonnet --effort medium`, with tools disabled. Its model
-calls use your Claude account. `--summarizer codex` instead runs ephemeral
+uses `claude -p --model sonnet --effort medium`, with tools disabled. Override
+the model with `--summary-model` and the effort with
+`claude_reasoning_effort`. Its model calls use your Claude account.
+`--summarizer codex` instead runs ephemeral
 `codex exec` calls with `--summary-model` (default `gpt-6-luna`) and high
 reasoning effort. `--summarizer opencode` uses `opencode run --format json` with
 `opencode-go/deepseek-v4.1-flash` by default (override with `--summary-model`);

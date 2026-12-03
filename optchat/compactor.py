@@ -75,8 +75,9 @@ class ClaudeConversation:
     """A fresh session per request."""
 
     def __init__(self, model: str = "sonnet", binary: str = "claude", timeout: float = 180,
-                 warmup: PrefixWarmup | None = None):
+                 effort: str = "medium", warmup: PrefixWarmup | None = None):
         self.model, self.binary, self.timeout = model, binary, timeout
+        self.effort = effort
         self.warmup = warmup
 
     @staticmethod
@@ -107,7 +108,7 @@ class ClaudeConversation:
     def _ask(self, blocks: Blocks) -> str:
         command = [self.binary, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
                    "--verbose", "--model", self.model,
-                   "--effort", "medium", "--tools", "", "--strict-mcp-config",
+                   "--effort", self.effort, "--tools", "", "--strict-mcp-config",
                    "--mcp-config", '{"mcpServers":{}}', "--setting-sources", "",
                    "--system-prompt", SYSTEM]
         # No project instructions or files are needed for compaction, and a
@@ -376,6 +377,7 @@ def summarizer_factory(config: dict):
         return lambda: ClaudeConversation(config.get("summary_model", "sonnet"),
                                           config.get("claude_binary", "claude"),
                                           config.get("summary_timeout", 180),
+                                          config.get("claude_reasoning_effort", "medium"),
                                           warmup=warmup)
     if provider == "codex":
         return lambda: CodexConversation(config.get("summary_model", "gpt-6-luna"),
