@@ -47,7 +47,8 @@ def write(path, content):
 def section(text):
     if START in text:
         return re.sub(re.escape(START) + r'.*?' + re.escape(END), lambda _: SECTION, text, flags=re.S)
-    return text.rstrip() + '\n\n' + SECTION + '\n'
+    prefix = text.rstrip()
+    return (prefix + '\n\n' if prefix else '') + SECTION + '\n'
 
 
 def unsection(text):
@@ -84,10 +85,30 @@ def remove_section(path):
         write(path, cleaned + '\n' if cleaned else '')
 
 
-def remove_claude_mcp(path):
+def remove_claude_mcp(path, command, args):
     document = json_file(path)
-    removed = document.pop('optchat', None) is not None
-    removed = document.get('mcpServers', {}).pop('optchat', None) is not None or removed
+    removed = False
+
+    def take(container):
+        nonlocal removed
+        server = container.get('optchat')
+        if server is None:
+            return
+        if not isinstance(server, dict):
+            raise RuntimeError('OptChat MCP registration is not an object; inspect before removing')
+        if server.get('command') != command or server.get('args') != args:
+            raise RuntimeError('A different OptChat Claude MCP server is already registered; inspect before removing')
+        container.pop('optchat')
+        removed = True
+
+    servers = document.get('mcpServers')
+    if isinstance(servers, dict):
+        take(servers)
+    # Older Claude configs may keep MCP servers at the root. Only touch a
+    # root key that actually looks like an MCP server.
+    top = document.get('optchat')
+    if isinstance(top, dict) and ('command' in top or 'type' in top):
+        take(document)
     if removed:
         write(path, json.dumps(document, ensure_ascii=False, indent=2) + '\n')
 
@@ -138,7 +159,7 @@ def main():
         install_hooks(claude_settings, 'claude', args.append_only)
         if args.append_only:
             remove_section(claude_path)
-            remove_claude_mcp(claude_mcp)
+            remove_claude_mcp(claude_mcp, command, args_)
         else:
             write(claude_path, section(claude_path.read_text() if claude_path.exists() else ''))
             document = json_file(claude_mcp)
