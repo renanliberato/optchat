@@ -282,19 +282,23 @@ the end of the cached prefix; the rest of the view and the task are not
 marked. On OpenRouter, OpenAI GPT-5.6 and GPT-6 models get an explicit
 breakpoint there, and Anthropic models get `cache_control` there and on the
 system prompt. Other models keep automatic caching.
-`openrouter_explicit_cache: false` disables both. The Claude, Codex and
-OpenCode CLIs receive the same text, unmarked; their own caching applies.
+`openrouter_explicit_cache: false` disables both. The Claude CLI receives the
+view as a `stream-json` content block with a one-hour `cache_control` mark
+(Claude Code marks its own system prompt for one hour, and the API rejects a
+five-minute mark after it). Codex and OpenCode receive the text unmarked and
+rely on their providers' automatic caching.
 
 Every try is a fresh request with no history. A line over the limit is
 retried with the same request plus a note of its size and where the limit
 cuts it. The model never sees its earlier tries.
 
-OpenRouter nodes share a `session_id` for provider sticky routing. One actual
-summary writes a cold prefix before other workers read it; no extra warm-up
-request is made. Short prefixes below a provider's minimum and expired or
-evicted caches can still miss; no artificial padding is added. ZDR and
-data-collection-deny routing remain mandatory; extended cache retention is
-not requested.
+OpenRouter nodes share a `session_id` for provider sticky routing. OpenRouter
+and Claude nodes single-flight a cold view: one actual summary writes the
+prefix before other workers read it, and no extra warm-up request is made.
+Short prefixes below a provider's minimum and expired or evicted caches can
+still miss; no artificial padding is added. ZDR and data-collection-deny
+routing remain mandatory on OpenRouter; extended cache retention is requested
+only by the Claude view mark.
 Defaults are 512-byte summary targets and a 128,000-byte view high watermark.
 The view budget counts the rendered UTF-8 bytes, including IDs, line separators,
 and chat tags. The low watermark is half the high watermark, with a floor of

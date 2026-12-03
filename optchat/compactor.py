@@ -74,8 +74,10 @@ class CommandConversation:
 class ClaudeConversation:
     """A fresh session per request."""
 
-    def __init__(self, model: str = "sonnet", binary: str = "claude", timeout: float = 180):
+    def __init__(self, model: str = "sonnet", binary: str = "claude", timeout: float = 180,
+                 warmup: PrefixWarmup | None = None):
         self.model, self.binary, self.timeout = model, binary, timeout
+        self.warmup = warmup
 
     @staticmethod
     def message(blocks: Blocks) -> dict:
@@ -96,6 +98,13 @@ class ClaudeConversation:
         return {"type": "user", "message": {"role": "user", "content": content}}
 
     def ask(self, blocks: Blocks) -> str:
+        prefix, _ = OpenRouterConversation.split(blocks)
+        if self.warmup is not None and prefix:
+            with self.warmup.use(prefix):
+                return self._ask(blocks)
+        return self._ask(blocks)
+
+    def _ask(self, blocks: Blocks) -> str:
         command = [self.binary, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
                    "--verbose", "--model", self.model,
                    "--effort", "medium", "--tools", "", "--strict-mcp-config",
@@ -231,7 +240,8 @@ class PrefixWarmup:
     No synthetic warm-up call. Locks apply only while a prefix is cold; warm
     requests run concurrently. Failed requests release the lock without warming.
     """
-    def __init__(self):
+    def __init__(self, ttl: float = 240):
+        self.ttl = ttl
         self.lock = threading.Lock()
         self.entries = OrderedDict()
 
@@ -243,12 +253,12 @@ class PrefixWarmup:
             self.entries.move_to_end(key)
             if len(self.entries) > 64:
                 self.entries.popitem(last=False)
-        if time.monotonic() - entry[1] < 240:
+        if time.monotonic() - entry[1] < self.ttl:
             yield
             return
         with entry[0]:
             # A preceding worker may have warmed this while we were waiting.
-            cold = time.monotonic() - entry[1] >= 240
+            cold = time.monotonic() - entry[1] >= self.ttl
             if cold:
                 yield
                 entry[1] = time.monotonic()
@@ -360,9 +370,13 @@ class OpenRouterConversation:
 def summarizer_factory(config: dict):
     provider = config.get("summarizer", "claude")
     if provider == "claude":
+        # The view mark lives for one hour, so a warmed prefix stays readable
+        # for the rest of the batch without re-serializing a cold request.
+        warmup = PrefixWarmup(ttl=3600)
         return lambda: ClaudeConversation(config.get("summary_model", "sonnet"),
                                           config.get("claude_binary", "claude"),
-                                          config.get("summary_timeout", 180))
+                                          config.get("summary_timeout", 180),
+                                          warmup=warmup)
     if provider == "codex":
         return lambda: CodexConversation(config.get("summary_model", "gpt-6-luna"),
                                          config.get("codex_binary", "codex"),

@@ -1,11 +1,14 @@
 """Cache invariants: compactions read one prefix that changes only at its end."""
+from contextlib import nullcontext
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from optchat.compactor import Compactor, OpenRouterConversation, PrefixWarmup, joined
+from optchat.compactor import (ClaudeConversation, Compactor, OpenRouterConversation,
+                               PrefixWarmup, joined, summarizer_factory)
 from optchat.memory import Memory, Part
 
 
@@ -70,6 +73,28 @@ class SummaryCacheTests(unittest.TestCase):
         self.assertEqual(self.mem.seen[-1].end, 40)
         self.assertTrue(lines[0].startswith("0+"))
         self.assertGreater(len(self.mem.view), len(self.mem.seen), "The main view is unaffected")
+
+
+class ClaudeWarmupTests(unittest.TestCase):
+    def test_claude_ask_single_flights_the_view_prefix(self):
+        used = []
+
+        class Warmup:
+            def use(self, prefix):
+                used.append(prefix)
+                return nullcontext()
+
+        blocks = [("<chat>\na\n", False), ("b\n", True), ("</chat>\ntask", False)]
+        with patch.object(ClaudeConversation, "_ask", return_value="line"):
+            reply = ClaudeConversation(warmup=Warmup()).ask(blocks)
+        self.assertEqual(reply, "line")
+        self.assertEqual(used, ["<chat>\na\nb\n"])
+
+    def test_claude_factory_shares_one_hour_warmup(self):
+        factory = summarizer_factory({"summarizer": "claude"})
+        first, second = factory(), factory()
+        self.assertIs(first.warmup, second.warmup)
+        self.assertEqual(first.warmup.ttl, 3600)
 
 
 class PrefixWarmupTests(unittest.TestCase):
