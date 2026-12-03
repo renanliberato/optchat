@@ -56,9 +56,13 @@ def parser():
                          help="Archive destination (default: ~/Desktop/optchat-backup.zip)")
     config = commands.add_parser("hooks", help="Print hook configuration to merge into agent settings")
     config.add_argument("agent", choices=["codex", "claude"])
+    config.add_argument("--append-only", action="store_true",
+                        help="Capture messages without injecting context or waiting for summaries")
     hooks = commands.add_parser("hook", help="Handle a lifecycle hook JSON object from stdin")
     hooks.add_argument("--agent", required=True, choices=["codex", "claude"])
     hooks.add_argument("--timeout", type=float, default=540)
+    hooks.add_argument("--append-only", action="store_true",
+                       help="Capture messages without injecting context or waiting for summaries")
     for name in ("run", "chat"):
         runner = commands.add_parser(name, help="Start a fresh agent turn" if name == "run" else "Interactive fresh-turn chat")
         runner.add_argument("--agent", choices=["codex", "claude", "opencode"], default="codex")
@@ -159,9 +163,9 @@ def execute(args):
         quiesce(home)
         output(str(backup(home, args.path)))
     elif command == "hooks":
-        output(hook_config(args.agent, home))
+        output(hook_config(args.agent, home, args.append_only))
     elif command == "hook":
-        output(hook(client, args.agent, json.load(sys.stdin), args.timeout))
+        output(hook(client, args.agent, json.load(sys.stdin), args.timeout, args.append_only))
     elif command == "mcp":
         serve_stdio(client)
     elif command == "run":

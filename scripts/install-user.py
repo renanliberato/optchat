@@ -1,4 +1,5 @@
 """Install this checkout's hooks, MCP registration, and standing instructions."""
+import argparse
 import json
 import os
 import re
@@ -49,14 +50,18 @@ def section(text):
     return text.rstrip() + '\n\n' + SECTION + '\n'
 
 
+def unsection(text):
+    return re.sub(re.escape(START) + r'.*?' + re.escape(END), '', text, flags=re.S).strip()
+
+
 def json_file(path):
     return json.loads(path.read_text()) if path.exists() else {}
 
 
-def install_hooks(path, agent):
+def install_hooks(path, agent, append_only=False):
     document = json_file(path)
     hooks = document.setdefault('hooks', {})
-    fragment = hook_config(agent, MEMORY)
+    fragment = hook_config(agent, MEMORY, append_only)
     for event, groups in fragment['hooks'].items():
         # Replace only our prior handlers; retain every unrelated matcher/handler.
         preserved = []
@@ -70,50 +75,90 @@ def install_hooks(path, agent):
     write(path, json.dumps(document, ensure_ascii=False, indent=2) + '\n')
 
 
-MEMORY.mkdir(mode=0o700, parents=True, exist_ok=True)
-if not (MEMORY / 'config.json').exists():
-    write(MEMORY / 'config.json', json.dumps({**DEFAULT_CONFIG, 'claude_binary': shutil.which('claude') or 'claude'}, indent=2) + '\n')
-install_hooks(USER / '.codex/hooks.json', 'codex')
-install_hooks(USER / '.claude/settings.json', 'claude')
+def remove_section(path):
+    if not path.exists():
+        return
+    text = path.read_text()
+    cleaned = unsection(text)
+    if cleaned != text.strip():
+        write(path, cleaned + '\n' if cleaned else '')
 
-config_path = USER / '.codex/config.toml'
-text = config_path.read_text() if config_path.exists() else ''
-parsed = tomllib.loads(text)
-old = parsed.get('developer_instructions', '')
-value = 'developer_instructions = ' + json.dumps(section(old), ensure_ascii=False) + '\n'
-if 'developer_instructions' in parsed:
-    pattern = r'''(?m)^developer_instructions\s*=\s*("(?:[^"\\]|\\.)*"|'[^']*')\s*(?:#[^\n]*)?$'''
-    text, replaced = re.subn(pattern, lambda _: value.rstrip(), text, count=1)
-    if replaced != 1:
-        raise RuntimeError('Existing multiline developer_instructions: refusing to replace it unsafely')
-else:
-    text = value + '\n' + text
-command, args = mcp_command(MEMORY)
-existing_codex = parsed.get('mcp_servers', {}).get('optchat')
-if existing_codex and (existing_codex.get('command') != command or existing_codex.get('args') != args):
-    raise RuntimeError('A different OptChat MCP server is already registered; inspect before overwriting')
-if not existing_codex:
-    text += '\n[mcp_servers.optchat]\ncommand = ' + json.dumps(command) + '\nargs = ' + json.dumps(args) + '\nstartup_timeout_sec = 30\n'
-tomllib.loads(text)
-write(config_path, text)
 
-claude_path = USER / '.claude/CLAUDE.md'
-write(claude_path, section(claude_path.read_text() if claude_path.exists() else ''))
-claude_mcp = USER / '.claude.json'
-document = json_file(claude_mcp)
-existing_claude = document.get('mcpServers', {}).get('optchat')
-if existing_claude and (existing_claude.get('command') != command or existing_claude.get('args') != args):
-    raise RuntimeError('A different OptChat Claude MCP server is already registered; inspect before overwriting')
-document.setdefault('mcpServers', {})['optchat'] = {'type': 'stdio', 'command': command, 'args': args}
-write(claude_mcp, json.dumps(document, ensure_ascii=False, indent=2) + '\n')
+def remove_claude_mcp(path):
+    document = json_file(path)
+    removed = document.pop('optchat', None) is not None
+    removed = document.get('mcpServers', {}).pop('optchat', None) is not None or removed
+    if removed:
+        write(path, json.dumps(document, ensure_ascii=False, indent=2) + '\n')
 
-launcher = USER / '.local/bin/optchat'
-launcher.parent.mkdir(parents=True, exist_ok=True)
-target = ROOT / '.venv/bin/optchat'
-if launcher.exists() or launcher.is_symlink():
-    if not launcher.is_symlink() or launcher.resolve() != target.resolve():
-        raise RuntimeError('An unrelated optchat executable already exists; refusing to replace it')
-else:
-    launcher.symlink_to(target)
-print('CLI', launcher)
-print('Backups', BACKUP)
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--agents', choices=('both', 'claude', 'codex'), default='both',
+                        help='Which agent settings to install (default: both)')
+    parser.add_argument('--append-only', action='store_true',
+                        help='Capture messages without context injection, queue waits, standing instructions, or MCP')
+    args = parser.parse_args()
+    if args.append_only and args.agents != 'claude':
+        parser.error('--append-only is currently supported only with --agents claude')
+
+    MEMORY.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not (MEMORY / 'config.json').exists():
+        write(MEMORY / 'config.json', json.dumps({**DEFAULT_CONFIG, 'claude_binary': shutil.which('claude') or 'claude'}, indent=2) + '\n')
+
+    if args.agents in ('both', 'codex'):
+        install_hooks(USER / '.codex/hooks.json', 'codex')
+        config_path = USER / '.codex/config.toml'
+        text = config_path.read_text() if config_path.exists() else ''
+        parsed = tomllib.loads(text)
+        old = parsed.get('developer_instructions', '')
+        value = 'developer_instructions = ' + json.dumps(section(old), ensure_ascii=False) + '\n'
+        if 'developer_instructions' in parsed:
+            pattern = r'''(?m)^developer_instructions\s*=\s*("(?:[^"\\]|\\.)*"|'[^']*')\s*(?:#[^\n]*)?$'''
+            text, replaced = re.subn(pattern, lambda _: value.rstrip(), text, count=1)
+            if replaced != 1:
+                raise RuntimeError('Existing multiline developer_instructions: refusing to replace it unsafely')
+        else:
+            text = value + '\n' + text
+        command, args_ = mcp_command(MEMORY)
+        existing_codex = parsed.get('mcp_servers', {}).get('optchat')
+        if existing_codex and (existing_codex.get('command') != command or existing_codex.get('args') != args_):
+            raise RuntimeError('A different OptChat MCP server is already registered; inspect before overwriting')
+        if not existing_codex:
+            text += '\n[mcp_servers.optchat]\ncommand = ' + json.dumps(command) + '\nargs = ' + json.dumps(args_) + '\nstartup_timeout_sec = 30\n'
+        tomllib.loads(text)
+        write(config_path, text)
+    else:
+        command, args_ = mcp_command(MEMORY)
+
+    if args.agents in ('both', 'claude'):
+        claude_settings = USER / '.claude/settings.json'
+        claude_path = USER / '.claude/CLAUDE.md'
+        claude_mcp = USER / '.claude.json'
+        install_hooks(claude_settings, 'claude', args.append_only)
+        if args.append_only:
+            remove_section(claude_path)
+            remove_claude_mcp(claude_mcp)
+        else:
+            write(claude_path, section(claude_path.read_text() if claude_path.exists() else ''))
+            document = json_file(claude_mcp)
+            existing_claude = document.get('mcpServers', {}).get('optchat')
+            if existing_claude and (existing_claude.get('command') != command or existing_claude.get('args') != args_):
+                raise RuntimeError('A different OptChat Claude MCP server is already registered; inspect before overwriting')
+            document.setdefault('mcpServers', {})['optchat'] = {'type': 'stdio', 'command': command, 'args': args_}
+            write(claude_mcp, json.dumps(document, ensure_ascii=False, indent=2) + '\n')
+
+    launcher = USER / '.local/bin/optchat'
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    target = ROOT / '.venv/bin/optchat'
+    if launcher.exists() or launcher.is_symlink():
+        if not launcher.is_symlink() or launcher.resolve() != target.resolve():
+            raise RuntimeError('An unrelated optchat executable already exists; refusing to replace it')
+    else:
+        launcher.symlink_to(target)
+    print('CLI', launcher)
+    print('Backups', BACKUP)
+
+
+if __name__ == '__main__':
+    main()

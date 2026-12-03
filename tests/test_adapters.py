@@ -96,6 +96,27 @@ class AdapterTests(unittest.TestCase):
             self.assertLess(len(context), 10_000)
         self.assertEqual(len(self.memory.messages), 0)
 
+    def test_append_only_hook_only_appends_and_never_injects_or_waits(self):
+        prompt = {"hook_event_name": "UserPromptSubmit", "session_id": "s", "prompt": "task"}
+        self.assertEqual(hook(self.client, "claude", prompt, append_only=True), {})
+        self.assertEqual([method for method, _ in self.client.calls], ["append"])
+        self.assertEqual([message.kind for message in self.memory.messages], ["user"])
+
+        self.client.calls.clear()
+        for event in ("SessionStart", "PreCompact", "PostCompact"):
+            payload = {"hook_event_name": event, "session_id": "s"}
+            self.assertEqual(hook(self.client, "claude", payload, append_only=True), {})
+        self.assertEqual(self.client.calls, [])
+
+        tool = {"hook_event_name": "PostToolUse", "session_id": "s", "tool_use_id": "t",
+                "tool_name": "Bash", "tool_input": {"command": "pwd"}, "tool_response": "here"}
+        hook(self.client, "claude", tool, append_only=True)
+        self.assertEqual([message.kind for message in self.memory.messages], ["user", "tool", "echo"])
+        config = hook_config("claude", self.home, append_only=True)
+        handler = config["hooks"]["UserPromptSubmit"][0]["hooks"][0]
+        self.assertIn("--append-only", handler["command"])
+        self.assertNotIn("additionalContextLimit", handler)
+
     def test_prompt_guidance_precedes_view_and_codex_allows_large_context(self):
         reply = hook(self.client, "codex", {"hook_event_name": "UserPromptSubmit", "prompt": "task"})
         context = reply["hookSpecificOutput"]["additionalContext"]

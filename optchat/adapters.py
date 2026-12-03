@@ -200,24 +200,13 @@ def run_turn(client, agent: str, text: str, binary=None, model=None, cwd=None,
             raise
 
 
-def hook(client, agent: str, payload: dict, timeout: float | None = None):
+def hook(client, agent: str, payload: dict, timeout: float | None = None, append_only: bool = False):
     if os.environ.get("OPTCHAT_WRAPPER") or os.environ.get("OPTCHAT_INTERNAL"):
         return {}  # The wrapper owns capture; the compactor must never capture itself.
     event = payload.get("hook_event_name")
     session = payload.get("session_id", "unknown")
     turn = payload.get("turn_id")
     prefix = f"hook:{agent}:{session}"
-    if event == "UserPromptSubmit":
-        key = f"{prefix}:{turn}:user" if turn else None
-        # Begin snapshots settled history before appending the current prompt.
-        # The exception path preserves input if the wait fails or is cancelled.
-        try:
-            begin = client.call("begin", text=payload.get("prompt", ""), event_key=key, timeout=timeout)
-        except BaseException:
-            client.call("append", kind="user", text=payload.get("prompt", ""), event_key=key)
-            raise
-        return {"hookSpecificOutput": {"hookEventName": event, "additionalContext":
-                OPTCHAT_GUIDANCE + "\n" + VIEW_DOC + "\n" + begin["view"]}}
     if event in {"PreToolUse", "PostToolUse", "PostToolUseFailure"}:
         tool_id = payload.get("tool_use_id")
         # Only use a dedupe key when the vendor supplied a stable call identity.
@@ -232,6 +221,23 @@ def hook(client, agent: str, payload: dict, timeout: float | None = None):
         # Codex supplies turn_id; Claude Stop calls without it are append-only.
         key = f"{prefix}:{turn}:talk:{hashlib.sha256(text.encode()).hexdigest()}" if turn else None
         client.call("append", kind="talk", text=text, event_key=key)
+    elif append_only:
+        # Capture the prompt, but never wait for the queue or inject prior context.
+        if event == "UserPromptSubmit":
+            key = f"{prefix}:{turn}:user" if turn else None
+            client.call("append", kind="user", text=payload.get("prompt", ""), event_key=key)
+        return {}
+    elif event == "UserPromptSubmit":
+        key = f"{prefix}:{turn}:user" if turn else None
+        # Begin snapshots settled history before appending the current prompt.
+        # The exception path preserves input if the wait fails or is cancelled.
+        try:
+            begin = client.call("begin", text=payload.get("prompt", ""), event_key=key, timeout=timeout)
+        except BaseException:
+            client.call("append", kind="user", text=payload.get("prompt", ""), event_key=key)
+            raise
+        return {"hookSpecificOutput": {"hookEventName": event, "additionalContext":
+                OPTCHAT_GUIDANCE + "\n" + VIEW_DOC + "\n" + begin["view"]}}
     elif event == "SessionStart":
         client.call("status")
         return {"hookSpecificOutput": {"hookEventName": event, "additionalContext":
@@ -241,16 +247,17 @@ def hook(client, agent: str, payload: dict, timeout: float | None = None):
     return {}
 
 
-def hook_config(agent: str, home: Path) -> dict:
+def hook_config(agent: str, home: Path, append_only: bool = False) -> dict:
     import shlex
     executable, arguments = mcp_command(home)
-    command = shlex.join([executable, *arguments[:-1], "hook", "--agent", agent])
+    flags = ["--agent", agent] + (["--append-only"] if append_only else [])
+    command = shlex.join([executable, *arguments[:-1], "hook", *flags])
     events = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "PreCompact", "PostCompact"]
     if agent == "claude":
         events.append("PostToolUseFailure")
     config = {"hooks": {event: [{"hooks": [{"type": "command", "command": command, "timeout": 600}]}]
                         for event in events}}
-    if agent == "codex":
+    if agent == "codex" and not append_only:
         # Keep the usual ~64k-token memory view inline, rather than Codex's
         # default 2,500-token preview. Larger unexpected output still spills.
         config["hooks"]["UserPromptSubmit"][0]["hooks"][0]["additionalContextLimit"] = 100_000

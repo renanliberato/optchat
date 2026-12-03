@@ -182,14 +182,31 @@ and installs `~/.local/bin/optchat`. It adds standing instructions to Codex's
 user `developer_instructions` and `~/.claude/CLAUDE.md`. The default Claude
 compactor uses an absolute executable path so desktop launches can find it.
 Review/trust the installed Codex hooks with `/hooks`, then start new sessions.
-The checkout and its virtualenv must remain at their installed paths.
+The checkout and its virtualenv must remain at their installed paths. Use
+`--agents claude` or `--agents codex` to install only one agent.
+
+To capture Claude sessions without injecting memory or waiting on the queue
+(append-only), install the Claude hooks in append-only mode:
+
+```sh
+.venv/bin/python scripts/install-user.py --agents claude --append-only
+```
+
+This replaces OptChat's Claude hook handlers with `--append-only` handlers,
+removes the OptChat section from `~/.claude/CLAUDE.md`, and removes the
+user-scope OptChat MCP registration. Prompts, tool calls/results and final
+replies are still appended, and the first append starts the daemon if needed,
+but no history view is injected, no summary wait occurs, and `SessionStart`,
+`PreCompact` and `PostCompact` do no queue work. `optchat hooks claude
+--append-only` prints the same fragment for manual merging. Append-only is
+currently supported for Claude only.
 
 Codex app and local Claude Desktop **Code** sessions can use these user settings;
 ordinary Claude Desktop **Chat** sessions do not run Claude Code hooks. Remote
 Claude Code environments require a separate installation. Native desktop sessions
 retain their native history; use `optchat run` or `optchat chat` for fresh turns.
 
-The fragment captures user prompts, tool calls/results and final replies;
+The normal fragment captures user prompts, tool calls/results and final replies;
 `UserPromptSubmit` waits for prior summaries and injects the history view.
 `SessionStart` adds OptChat usage instructions, including how to navigate memory
 with `zoom` and `date`; those instructions also precede every injected view and
