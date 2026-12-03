@@ -77,20 +77,49 @@ class ClaudeConversation:
     def __init__(self, model: str = "sonnet", binary: str = "claude", timeout: float = 180):
         self.model, self.binary, self.timeout = model, binary, timeout
 
+    @staticmethod
+    def message(blocks: Blocks) -> dict:
+        """A user message whose view prefix carries its own cache mark.
+
+        Plain text input is one block, so Claude Code's only mark sits after the
+        task and no later compaction can read the shared view. The mark uses
+        Claude Code's 1-hour lifetime: the API rejects a 5-minute mark placed
+        after its 1-hour system mark.
+        """
+        prefix, rest = OpenRouterConversation.split(blocks)
+        content = []
+        if prefix:
+            content.append({"type": "text", "text": prefix,
+                            "cache_control": {"type": "ephemeral", "ttl": "1h"}})
+        if rest or not content:
+            content.append({"type": "text", "text": rest})
+        return {"type": "user", "message": {"role": "user", "content": content}}
+
     def ask(self, blocks: Blocks) -> str:
-        command = [self.binary, "-p", "--output-format", "json", "--model", self.model,
+        command = [self.binary, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+                   "--verbose", "--model", self.model,
                    "--effort", "medium", "--tools", "", "--strict-mcp-config",
                    "--mcp-config", '{"mcpServers":{}}', "--setting-sources", "",
                    "--system-prompt", SYSTEM]
         # No project instructions or files are needed for compaction, and a
         # stable cwd survives the daemon's directory being moved or deleted.
         with tempfile.TemporaryDirectory(prefix="optchat-summary-") as cwd:
-            result = subprocess.run(command, input=joined(blocks), capture_output=True, text=True,
+            result = subprocess.run(command, input=json.dumps(self.message(blocks), ensure_ascii=False) + "\n",
+                                    capture_output=True, text=True,
                                     timeout=self.timeout, cwd=cwd,
                                     env={**os.environ, "OPTCHAT_INTERNAL": "1"})
         if result.returncode:
             raise RuntimeError(f"Claude compactor exited {result.returncode}: {result.stderr[-2000:]}")
-        reply = json.loads(result.stdout)
+        reply = None
+        for line in result.stdout.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict) and event.get("type") == "result":
+                reply = event
+        if reply is None:
+            raise RuntimeError("Claude compactor returned no result: " + result.stderr[-2000:])
         if reply.get("is_error"):
             raise RuntimeError(str(reply.get("result", "Claude compactor failed")))
         usage = reply.get("usage")

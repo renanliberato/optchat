@@ -96,7 +96,7 @@ class MonitorTests(unittest.TestCase):
 
     def test_vendor_usage_is_normalized_without_double_counting_cache(self):
         from subprocess import CompletedProcess
-        claude_reply = {'result': 'summary', 'usage': {'input_tokens': 10,
+        claude_reply = {'type': 'result', 'result': 'summary', 'usage': {'input_tokens': 10,
             'output_tokens': 4, 'cache_read_input_tokens': 20, 'cache_creation_input_tokens': 5}}
         codex_events = [{'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'summary'}},
                         {'type': 'turn.completed', 'usage': {'input_tokens': 30,
@@ -109,3 +109,23 @@ class MonitorTests(unittest.TestCase):
             codex = CodexConversation()
             self.assertEqual(codex.ask([('prompt', False)]), 'summary')
             self.assertEqual(codex.last_usage, {'input': 10, 'output': 4, 'cache_read': 20})
+
+    def test_claude_compactor_marks_the_view_prefix_for_the_cache(self):
+        from subprocess import CompletedProcess
+        events = [{'type': 'system', 'subtype': 'init'},
+                  {'type': 'result', 'result': 'line', 'is_error': False, 'usage': {}}]
+        with patch('optchat.compactor.subprocess.run',
+                   return_value=CompletedProcess([], 0, '\n'.join(map(json.dumps, events)), '')) as run:
+            claude = ClaudeConversation()
+            self.assertEqual(claude.ask([('<chat>\na\n', False), ('b\n', True), ('</chat>\ntask', False)]), 'line')
+        command = run.call_args.args[0]
+        self.assertEqual(command[command.index('--input-format') + 1], 'stream-json')
+        message = json.loads(run.call_args.kwargs['input'])
+        self.assertEqual(message['message']['content'], [
+            {'type': 'text', 'text': '<chat>\na\nb\n', 'cache_control': {'type': 'ephemeral', 'ttl': '1h'}},
+            {'type': 'text', 'text': '</chat>\ntask'}])
+        with patch('optchat.compactor.subprocess.run',
+                   return_value=CompletedProcess([], 0, '\n'.join(map(json.dumps, events)), '')) as run:
+            ClaudeConversation().ask([('plain', False)])
+        self.assertEqual(json.loads(run.call_args.kwargs['input'])['message']['content'],
+                         [{'type': 'text', 'text': 'plain'}])
