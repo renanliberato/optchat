@@ -205,7 +205,8 @@ class Client:
                                        cwd=str(self.home), env=env, start_new_session=True)
         finally:
             log.close()
-        deadline = time.monotonic() + 10
+        # Large imported histories can take longer than ten seconds to load.
+        deadline = time.monotonic() + float(os.environ.get("OPTCHAT_START_TIMEOUT", "60"))
         while time.monotonic() < deadline:
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
