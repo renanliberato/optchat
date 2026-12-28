@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from optchat import opencode
-from optchat.adapters import Events, agent_command, run_turn
+from optchat.adapters import Events, agent_command, hook, hook_config, run_turn
 from optchat.cli import execute, parser
 from optchat.compactor import SYSTEM, OpenCodeConversation, summarizer_factory
 from test_adapters import LocalClient
@@ -111,3 +111,75 @@ class OpenCodeTests(unittest.TestCase):
                 conversation = OpenCodeConversation()
                 with self.assertRaises(RuntimeError):
                     conversation.ask([("compress", False)])
+
+    def test_append_only_plugin_config_embeds_command_and_never_injects(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            with self.assertRaises(ValueError):
+                hook_config("opencode", home)
+            fragment = hook_config("opencode", home, append_only=True)
+            self.assertEqual(list(fragment), ["plugins"])
+            plugin_dir = Path(fragment["plugins"][0])
+            self.assertEqual(plugin_dir, home / "hooks" / "opencode")
+            plugin = plugin_dir / "index.js"
+            source = plugin.read_text()
+            self.assertEqual(plugin.stat().st_mode & 0o777, 0o600)
+            self.assertIn('id: "optchat-capture"', source)
+            self.assertIn('"--agent", "opencode"', source)
+            self.assertIn('"--append-only"', source)
+            self.assertIn("detached: true", source)
+            self.assertIn('ctx.tool.hook("execute.before"', source)
+            self.assertIn('ctx.tool.hook("execute.after"', source)
+            self.assertIn("OPTCHAT_WRAPPER", source)
+            self.assertIn("ctx.session.get", source)
+            self.assertNotIn("ctx.session.hook(", source)
+            self.assertNotIn("hookEventName", source)
+
+    def test_hooks_command_prints_opencode_plugin_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = parser().parse_args(["--home", directory, "hooks", "opencode", "--append-only"])
+            with patch("builtins.print") as printed:
+                execute(args)
+            fragment = json.loads(printed.call_args.args[0])
+            self.assertEqual(fragment, {"plugins": [str(Path(directory).resolve() / "hooks" / "opencode")]})
+            hook_args = parser().parse_args(["hook", "--agent", "opencode", "--append-only"])
+            self.assertTrue(hook_args.append_only)
+
+    def test_opencode_append_only_hook_captures_and_dedupes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            memory = Memory(home)
+            client = LocalClient(memory)
+            try:
+                with self.assertRaises(ValueError):
+                    hook(client, "opencode", {"hook_event_name": "SessionStart"})
+                prompt = {"hook_event_name": "UserPromptSubmit", "session_id": "s",
+                          "turn_id": "inbox1", "prompt": "hello"}
+                self.assertEqual(hook(client, "opencode", prompt, append_only=True), {})
+                self.assertEqual(hook(client, "opencode", prompt, append_only=True), {})
+                self.assertEqual(hook(client, "opencode", {**prompt, "turn_id": "inbox2"}, append_only=True), {})
+                pre = {"hook_event_name": "PreToolUse", "session_id": "s", "tool_use_id": "call1",
+                       "tool_name": "shell", "tool_input": {"command": "pwd"}}
+                post = {"hook_event_name": "PostToolUse", "session_id": "s", "tool_use_id": "call1",
+                        "tool_name": "shell", "tool_input": {"command": "pwd"}, "tool_response": {"output": "/tmp"}}
+                self.assertEqual(hook(client, "opencode", pre, append_only=True), {})
+                self.assertEqual(hook(client, "opencode", post, append_only=True), {})
+                self.assertEqual(hook(client, "opencode", post, append_only=True), {})
+                failed = {"hook_event_name": "PostToolUseFailure", "session_id": "s", "tool_use_id": "call2",
+                          "tool_name": "read", "tool_input": {"path": "/missing"}, "error": {"message": "denied"}}
+                self.assertEqual(hook(client, "opencode", failed, append_only=True), {})
+                stop = {"hook_event_name": "Stop", "session_id": "s", "turn_id": "msg:0",
+                        "last_assistant_message": "done"}
+                self.assertEqual(hook(client, "opencode", stop, append_only=True), {})
+                self.assertEqual(hook(client, "opencode", stop, append_only=True), {})
+                self.assertEqual([message.kind for message in memory.messages],
+                                 ["user", "user", "tool", "echo", "tool", "echo", "talk"])
+                self.assertIn("denied", memory.messages[5].text)
+                self.assertEqual(memory.messages[-1].text, "done")
+                self.assertTrue(all(method == "append" for method, _ in client.calls))
+                with patch.dict(os.environ, {"OPTCHAT_WRAPPER": "1"}):
+                    self.assertEqual(hook(client, "opencode", prompt, append_only=True), {})
+                with patch.dict(os.environ, {"OPTCHAT_INTERNAL": "1"}):
+                    self.assertEqual(hook(client, "opencode", prompt, append_only=True), {})
+            finally:
+                memory.close()

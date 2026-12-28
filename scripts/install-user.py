@@ -11,7 +11,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from optchat.adapters import hook_config, mcp_command
+from optchat.adapters import hook_command, hook_config, mcp_command
+from optchat import opencode
 from optchat.compactor import OPTCHAT_GUIDANCE, VIEW_DOC
 from optchat.daemon import DEFAULT_CONFIG
 
@@ -115,13 +116,15 @@ def remove_claude_mcp(path, command, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--agents', choices=('both', 'claude', 'codex'), default='both',
+    parser.add_argument('--agents', choices=('both', 'claude', 'codex', 'opencode'), default='both',
                         help='Which agent settings to install (default: both)')
     parser.add_argument('--append-only', action='store_true',
                         help='Capture messages without context injection, queue waits, standing instructions, or MCP')
     args = parser.parse_args()
-    if args.append_only and args.agents != 'claude':
-        parser.error('--append-only is currently supported only with --agents claude')
+    if args.append_only and args.agents not in ('claude', 'opencode'):
+        parser.error('--append-only is currently supported only with --agents claude or opencode')
+    if args.agents == 'opencode' and not args.append_only:
+        parser.error('--agents opencode requires --append-only')
 
     MEMORY.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not (MEMORY / 'config.json').exists():
@@ -168,6 +171,12 @@ def main():
                 raise RuntimeError('A different OptChat Claude MCP server is already registered; inspect before overwriting')
             document.setdefault('mcpServers', {})['optchat'] = {'type': 'stdio', 'command': command, 'args': args_}
             write(claude_mcp, json.dumps(document, ensure_ascii=False, indent=2) + '\n')
+
+    if args.agents == 'opencode':
+        # Global OpenCode plugins are auto-discovered from this directory, so
+        # no edits to opencode.json(c) are needed.
+        source = opencode.hook_plugin_source(hook_command('opencode', MEMORY, append_only=True))
+        write(USER / '.config/opencode/plugins/optchat.js', source)
 
     launcher = USER / '.local/bin/optchat'
     launcher.parent.mkdir(parents=True, exist_ok=True)

@@ -65,8 +65,9 @@ inline configuration (`OPENCODE_CONFIG_CONTENT`), without editing your settings.
 Fresh sessions are created each turn; OpenCode may retain them in its local database,
 with sharing disabled. Its configured permissions apply; requests requiring approval
 are rejected by the noninteractive CLI. Codex `--sandbox` and Claude
-`--permission-mode` options are rejected for OpenCode. OpenCode lifecycle hooks
-are not supported; use the `run`/`chat` wrapper for shared-memory capture.
+`--permission-mode` options are rejected for OpenCode. Persistent OpenCode sessions
+can use the append-only plugin hook described below; wrapper and compactor sessions
+are excluded from plugin capture so their turns are not duplicated.
 Set `opencode_binary` in `config.json` to override the summarizer executable.
 For a new OpenCode-backed chat directory:
 
@@ -164,11 +165,16 @@ For an existing persistent agent session, generate a configuration fragment:
 ```sh
 optchat hooks codex > codex-hooks.json
 optchat hooks claude > claude-hooks.json
+optchat hooks opencode --append-only > opencode-plugin.json
 ```
 
-Merge its `hooks` object into `.codex/hooks.json` (or `~/.codex/hooks.json`) for
-Codex, or `.claude/settings.json` for Claude. Preserve existing handlers. In
+Merge the first two `hooks` objects into `.codex/hooks.json` (or `~/.codex/hooks.json`)
+for Codex, or `.claude/settings.json` for Claude. Preserve existing handlers. In
 Codex, review/trust hooks through `/hooks` and enable its hooks feature if needed.
+The OpenCode fragment is a `plugins` array containing the directory of a generated
+capture-only plugin; merge that directory into `plugins` in `opencode.jsonc`, or
+copy `index.js` into a discovered `.opencode/plugins/` directory. OpenCode requires
+`--append-only`; the fragment cannot inject context.
 
 To install this checkout for your user account after creating the virtualenv:
 
@@ -183,23 +189,35 @@ user `developer_instructions` and `~/.claude/CLAUDE.md`. The default Claude
 compactor uses an absolute executable path so desktop launches can find it.
 Review/trust the installed Codex hooks with `/hooks`, then start new sessions.
 The checkout and its virtualenv must remain at their installed paths. Use
-`--agents claude` or `--agents codex` to install only one agent.
+`--agents claude`, `--agents codex` or `--agents opencode` to install only one
+agent. OpenCode installation requires `--append-only`.
 
-To capture Claude sessions without injecting memory or waiting on the queue
-(append-only), install the Claude hooks in append-only mode:
+To capture persistent sessions without injecting memory or waiting on the queue
+(append-only), install the Claude hooks and/or the OpenCode plugin in append-only
+mode:
 
 ```sh
 .venv/bin/python scripts/install-user.py --agents claude --append-only
+.venv/bin/python scripts/install-user.py --agents opencode --append-only
 ```
 
-This replaces OptChat's Claude hook handlers with `--append-only` handlers,
+For Claude, this replaces OptChat's hook handlers with `--append-only` handlers,
 removes the OptChat section from `~/.claude/CLAUDE.md`, and removes the
 user-scope OptChat MCP registration. Prompts, tool calls/results and final
 replies are still appended, and the first append starts the daemon if needed,
 but no history view is injected, no summary wait occurs, and `SessionStart`,
 `PreCompact` and `PostCompact` do no queue work. `optchat hooks claude
---append-only` prints the same fragment for manual merging. Append-only is
-currently supported for Claude only.
+--append-only` prints the same fragment for manual merging.
+
+For OpenCode, the installer writes `~/.config/opencode/plugins/optchat.js`,
+which OpenCode discovers automatically from its global config directory; it
+does not edit `opencode.jsonc` or add MCP/standing instructions. The plugin
+subscribes to OpenCode session events and tool hooks, appends user prompts, tool
+calls/results and completed assistant text, and never injects context or waits
+for summaries. It skips `optchat` wrapper/compactor sessions and honors
+`OPTCHAT_WRAPPER=1` / `OPTCHAT_INTERNAL=1` when inherited by a private server.
+Reload or restart OpenCode after installing the plugin. Append-only installation
+is supported for Claude and OpenCode.
 
 Codex app and local Claude Desktop **Code** sessions can use these user settings;
 ordinary Claude Desktop **Chat** sessions do not run Claude Code hooks. Remote

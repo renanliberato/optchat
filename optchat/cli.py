@@ -54,12 +54,12 @@ def parser():
     backup_ = commands.add_parser("backup", help="Stop the daemon and replace a zip of the whole memory directory")
     backup_.add_argument("path", nargs="?", type=Path, default=Path("~/Desktop/optchat-backup.zip"),
                          help="Archive destination (default: ~/Desktop/optchat-backup.zip)")
-    config = commands.add_parser("hooks", help="Print hook configuration to merge into agent settings")
-    config.add_argument("agent", choices=["codex", "claude"])
+    config = commands.add_parser("hooks", help="Print hook or plugin configuration to merge into agent settings")
+    config.add_argument("agent", choices=["codex", "claude", "opencode"])
     config.add_argument("--append-only", action="store_true",
                         help="Capture messages without injecting context or waiting for summaries")
     hooks = commands.add_parser("hook", help="Handle a lifecycle hook JSON object from stdin")
-    hooks.add_argument("--agent", required=True, choices=["codex", "claude"])
+    hooks.add_argument("--agent", required=True, choices=["codex", "claude", "opencode"])
     hooks.add_argument("--timeout", type=float, default=540)
     hooks.add_argument("--append-only", action="store_true",
                        help="Capture messages without injecting context or waiting for summaries")

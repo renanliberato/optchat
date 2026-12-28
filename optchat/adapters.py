@@ -201,6 +201,8 @@ def run_turn(client, agent: str, text: str, binary=None, model=None, cwd=None,
 
 
 def hook(client, agent: str, payload: dict, timeout: float | None = None, append_only: bool = False):
+    if agent == "opencode" and not append_only:
+        raise ValueError("OpenCode capture is append-only; use --append-only")
     if os.environ.get("OPTCHAT_WRAPPER") or os.environ.get("OPTCHAT_INTERNAL"):
         return {}  # The wrapper owns capture; the compactor must never capture itself.
     event = payload.get("hook_event_name")
@@ -247,11 +249,19 @@ def hook(client, agent: str, payload: dict, timeout: float | None = None, append
     return {}
 
 
-def hook_config(agent: str, home: Path, append_only: bool = False) -> dict:
-    import shlex
+def hook_command(agent: str, home: Path, append_only: bool = False) -> list[str]:
     executable, arguments = mcp_command(home)
     flags = ["--agent", agent] + (["--append-only"] if append_only else [])
-    command = shlex.join([executable, *arguments[:-1], "hook", *flags])
+    return [executable, *arguments[:-1], "hook", *flags]
+
+
+def hook_config(agent: str, home: Path, append_only: bool = False) -> dict:
+    import shlex
+    if agent == "opencode":
+        if not append_only:
+            raise ValueError("OpenCode capture is append-only; use --append-only")
+        return opencode.hook_config(home, hook_command(agent, home, append_only))
+    command = shlex.join(hook_command(agent, home, append_only))
     events = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "PreCompact", "PostCompact"]
     if agent == "claude":
         events.append("PostToolUseFailure")

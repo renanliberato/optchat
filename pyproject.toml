@@ -13,7 +13,7 @@ dependencies = []
 optchat = "optchat.cli:main"
 
 [tool.setuptools.package-data]
-optchat = ["prompts/*.txt"]
+optchat = ["prompts/*.txt", "opencode_plugin.js"]
 
 [tool.setuptools.packages.find]
 include = ["optchat*"]
